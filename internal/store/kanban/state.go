@@ -2,7 +2,6 @@ package kanban
 
 import (
 	"context"
-	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +12,52 @@ import (
 // Unexported projection helpers run within their caller's existing lock boundary.
 
 func (s *Store) State(projectRef string, filter CardFilter) (model.State, error) {
+	if !filter.IncludeArchived {
+		snap, err := s.loadDirectory(context.Background())
+		if err != nil {
+			return model.State{}, err
+		}
+		state := model.State{
+			StorePath: s.home.Root,
+			Projects:  cloneProjects(snap.activeProjects),
+			Boards:    []model.Board{},
+			Cards:     []model.Card{},
+			Chats:     []model.Card{},
+		}
+		if len(snap.activeProjects) == 0 {
+			if strings.TrimSpace(projectRef) != "" {
+				_, err = resolveProject(snap.activeProjects, snap.canonicalProjectRef(projectRef))
+				return model.State{}, err
+			}
+			return state, nil
+		}
+		project, err := resolveProject(snap.activeProjects, snap.canonicalProjectRef(projectRef))
+		if err != nil && projectRef == "" {
+			project = snap.activeProjects[0]
+		} else if err != nil {
+			return model.State{}, err
+		}
+		clonedProject := cloneProject(project)
+		state.Project = &clonedProject
+		if boards := snap.boardsByProject[project.ID]; len(boards) > 0 {
+			state.Boards = cloneBoards(boards)
+		}
+		filter.Project = project.ID
+		filter.Scope = model.ConversationScopeBoard
+		state.Cards, err = filterCardsFromSnap(snap, filter)
+		if err != nil {
+			return model.State{}, err
+		}
+		state.Chats, err = filterCardsFromSnap(snap, CardFilter{
+			Project: project.ID,
+			Scope:   model.ConversationScopeChat,
+			Query:   filter.Query,
+			Runtime: filter.Runtime,
+			Limit:   filter.Limit,
+		})
+		return state, err
+	}
+
 	projects, err := s.ListProjects()
 	if err != nil {
 		return model.State{}, err
@@ -70,105 +115,76 @@ func (s *Store) GlobalStateContext(ctx context.Context) (model.State, error) {
 	if err := s.home.RecoverMutation(); err != nil {
 		return model.State{}, err
 	}
-	revision, err := s.home.MetadataRevision()
+	revision, err := s.currentDirectoryRevision()
 	if err != nil {
 		return model.State{}, err
 	}
 	if s.globalStateSnapshot != nil && s.globalStateRevision == revision {
 		return cloneState(*s.globalStateSnapshot), nil
 	}
-	result, err := s.materializeGlobalStateContext(ctx)
+	var snap *directorySnapshot
+	s.dirMu.RLock()
+	if s.dirSnap != nil && s.dirSnap.revision == revision {
+		snap = s.dirSnap
+	}
+	s.dirMu.RUnlock()
+	if snap == nil {
+		snap, err = s.buildDirectorySnapshot(ctx, revision)
+		if err != nil {
+			return model.State{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return model.State{}, err
+		}
+		s.dirMu.Lock()
+		s.dirSnap = snap
+		s.dirMu.Unlock()
+	}
+	globalPositions, err := s.globalPositionsFor(snap)
 	if err != nil {
 		return model.State{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return model.State{}, err
-	}
-	cached := cloneState(result)
+	cached := stateFromDirectorySnapshot(s.home.Root, snap, globalPositions)
 	s.globalStateSnapshot = &cached
 	s.globalStateRevision = revision
-	return result, nil
+	return cloneState(cached), nil
 }
 
-func (s *Store) materializeGlobalStateContext(ctx context.Context) (model.State, error) {
-	projects, err := s.listProjects()
-	if err != nil {
-		return model.State{}, err
-	}
-	boards, err := s.sharedBoards()
-	if err != nil {
-		return model.State{}, err
-	}
-	cards, err := s.listCardsContext(ctx, true)
-	if err != nil {
-		return model.State{}, err
-	}
-
+func stateFromDirectorySnapshot(storeRoot string, snap *directorySnapshot, globalPositions map[string]int64) model.State {
 	result := model.State{
-		StorePath: s.home.Root,
-		Projects:  []model.Project{},
+		StorePath: storeRoot,
+		Projects:  make([]model.Project, 0, len(snap.activeProjects)),
 		Boards:    []model.Board{},
 		Cards:     []model.Card{},
 		Chats:     []model.Card{},
 	}
-	boardsByProject := make(map[string][]model.Board, len(projects))
-	for _, board := range boards {
-		if !board.Retired {
-			boardsByProject[board.ProjectID] = append(boardsByProject[board.ProjectID], board)
-		}
-	}
-	cardsByProject := make(map[string][]model.Card, len(projects))
-	chatsByProject := make(map[string][]model.Card, len(projects))
-	for _, card := range cards {
-		if card.Archived {
-			continue
-		}
-		if card.Scope == model.ConversationScopeChat {
-			chatsByProject[card.ProjectID] = append(chatsByProject[card.ProjectID], card)
-		} else {
-			cardsByProject[card.ProjectID] = append(cardsByProject[card.ProjectID], card)
-		}
-	}
-	sortCards := func(items []model.Card) {
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].Lane != items[j].Lane {
-				return items[i].Lane < items[j].Lane
-			}
-			return cardOrderLess(items[i], items[j])
-		})
-	}
-	for projectID := range cardsByProject {
-		sortCards(cardsByProject[projectID])
-	}
-	for projectID := range chatsByProject {
-		sortCards(chatsByProject[projectID])
-	}
-	for _, project := range projects {
-		if project.Archived {
-			continue
-		}
-		projectBoards := boardsByProject[project.ID]
-		projectCards := cardsByProject[project.ID]
-		projectChats := chatsByProject[project.ID]
-		project.BoardCount = len(projectBoards)
-		project.CardCount = len(projectCards)
-		project.ChatCount = len(projectChats)
+	for _, project := range snap.activeProjects {
 		result.Projects = append(result.Projects, project)
-		result.Boards = append(result.Boards, projectBoards...)
-		result.Cards = append(result.Cards, projectCards...)
-		result.Chats = append(result.Chats, projectChats...)
+		result.Boards = append(result.Boards, snap.boardsByProject[project.ID]...)
+		for _, card := range snap.activeCardsByProject[project.ID] {
+			if pos, ok := globalPositions[card.ID]; ok {
+				card.Position = pos
+			}
+			result.Cards = append(result.Cards, card)
+		}
+		for _, chat := range snap.activeChatsByProject[project.ID] {
+			if pos, ok := globalPositions[chat.ID]; ok {
+				chat.Position = pos
+			}
+			result.Chats = append(result.Chats, chat)
+		}
 	}
-	return result, nil
+	return result
 }
 
 func cloneState(value model.State) model.State {
 	result := value
-	result.Projects = append([]model.Project(nil), value.Projects...)
-	result.Boards = append([]model.Board(nil), value.Boards...)
-	result.Cards = append([]model.Card(nil), value.Cards...)
-	result.Chats = append([]model.Card(nil), value.Chats...)
+	result.Projects = cloneProjects(value.Projects)
+	result.Boards = cloneBoards(value.Boards)
+	result.Cards = cloneCards(value.Cards)
+	result.Chats = cloneCards(value.Chats)
 	if value.Project != nil {
-		project := *value.Project
+		project := cloneProject(*value.Project)
 		result.Project = &project
 	}
 	return result

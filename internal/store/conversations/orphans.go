@@ -5,7 +5,34 @@ import (
 
 	"github.com/dbpprt/dieter/internal/model"
 	"github.com/dbpprt/dieter/internal/store/home"
+	"github.com/dbpprt/dieter/internal/store/replica"
 )
+
+type orphanCheckRevision struct {
+	changes  uint64
+	metadata home.Revision
+	replica  replica.Revision
+}
+
+func (s *Store) currentOrphanCheckRevision() (orphanCheckRevision, error) {
+	changes, err := s.home.ChangeCount()
+	if err != nil {
+		return orphanCheckRevision{}, err
+	}
+	metadata, err := s.home.MetadataRevision()
+	if err != nil {
+		return orphanCheckRevision{}, err
+	}
+	repRev, err := s.replica.CurrentRevision()
+	if err != nil {
+		return orphanCheckRevision{}, err
+	}
+	return orphanCheckRevision{
+		changes:  changes,
+		metadata: metadata,
+		replica:  repRev,
+	}, nil
+}
 
 // OrphanedTurnCards returns durable turns that claim to be active but have no
 // lease owned by a live Dieter process. Cold directory/status reads happen
@@ -21,6 +48,23 @@ func (s *Store) OrphanedTurnCards() ([]model.Card, error) {
 	if err != nil {
 		return nil, err
 	}
+	var rev orphanCheckRevision
+	var haveRev bool
+	if len(activeLeases) == 0 && !s.home.SyncMutationPending() {
+		if r, revErr := s.currentOrphanCheckRevision(); revErr == nil {
+			rev, haveRev = r, true
+			s.orphanMu.Lock()
+			if s.orphanClean && s.orphanRev == rev {
+				s.orphanMu.Unlock()
+				return nil, nil
+			}
+			s.orphanMu.Unlock()
+		}
+	} else {
+		s.orphanMu.Lock()
+		s.orphanClean = false
+		s.orphanMu.Unlock()
+	}
 	active := make(map[string]bool, len(activeLeases))
 	for _, lease := range activeLeases {
 		active[lease.CardID] = true
@@ -30,6 +74,14 @@ func (s *Store) OrphanedTurnCards() ([]model.Card, error) {
 		return nil, err
 	}
 	if len(cards) == 0 {
+		if haveRev && !s.home.SyncMutationPending() {
+			if after, revErr := s.currentOrphanCheckRevision(); revErr == nil && after == rev {
+				s.orphanMu.Lock()
+				s.orphanClean = true
+				s.orphanRev = rev
+				s.orphanMu.Unlock()
+			}
+		}
 		return nil, nil
 	}
 	identity, err := s.replica.PeerIdentity()
@@ -50,8 +102,19 @@ func (s *Store) OrphanedTurnCards() ([]model.Card, error) {
 		}
 	}
 	if len(orphaned) == 0 {
+		if haveRev && !s.home.SyncMutationPending() {
+			if after, revErr := s.currentOrphanCheckRevision(); revErr == nil && after == rev {
+				s.orphanMu.Lock()
+				s.orphanClean = true
+				s.orphanRev = rev
+				s.orphanMu.Unlock()
+			}
+		}
 		return orphaned, nil
 	}
+	s.orphanMu.Lock()
+	s.orphanClean = false
+	s.orphanMu.Unlock()
 	// A turn may have acquired a lease while the directory was being scanned.
 	release, err = s.home.BeginWriteLock()
 	if err != nil {

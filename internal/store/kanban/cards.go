@@ -205,21 +205,17 @@ func (s *Store) cardExists(id string) bool {
 }
 
 func (s *Store) ListAllCards(includeArchived bool) ([]model.Card, error) {
-	return s.listCardsContext(context.Background(), includeArchived)
+	if !includeArchived {
+		snap, err := s.loadDirectory(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		return cloneCards(snap.activeCards), nil
+	}
+	return s.listCardsContext(context.Background(), true)
 }
 
 func (s *Store) listCardsContext(ctx context.Context, includeArchived bool) ([]model.Card, error) {
-	paths, err := home.ListMarkdown(s.home.CardDir())
-	if err != nil {
-		return nil, err
-	}
-	if includeArchived {
-		archived, archivedErr := home.ListMarkdown(s.home.ArchivedCardDir())
-		if archivedErr != nil {
-			return nil, archivedErr
-		}
-		paths = append(paths, archived...)
-	}
 	// One snapshot for the whole list: a snapshot per card (readCard) cost a
 	// transaction and cold caches for every card and its dependencies.
 	_, data, err := s.replica.ListSnapshot()
@@ -227,6 +223,18 @@ func (s *Store) listCardsContext(ctx context.Context, includeArchived bool) ([]m
 	if err != nil {
 		return nil, err
 	}
+	if !includeArchived {
+		return s.activeCardsFrom(ctx, data)
+	}
+	paths, err := home.ListMarkdown(s.home.CardDir())
+	if err != nil {
+		return nil, err
+	}
+	archived, archivedErr := home.ListMarkdown(s.home.ArchivedCardDir())
+	if archivedErr != nil {
+		return nil, archivedErr
+	}
+	paths = append(paths, archived...)
 	result := make([]model.Card, 0, len(paths))
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
@@ -246,11 +254,9 @@ func (s *Store) listCardsContext(ctx context.Context, includeArchived bool) ([]m
 		if !ok {
 			continue
 		}
-		if includeArchived || !item.Archived {
-			result = append(result, item)
-		}
+		result = append(result, item)
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(result))
 	for _, card := range result {
 		seen[card.ID] = true
 	}
@@ -260,7 +266,7 @@ func (s *Store) listCardsContext(ctx context.Context, includeArchived bool) ([]m
 			if err != nil {
 				return nil, err
 			}
-			if ready && (includeArchived || !card.Archived) {
+			if ready {
 				result = append(result, card)
 			}
 		}
@@ -280,22 +286,9 @@ func (s *Store) readCard(path string) (model.Card, error) {
 // readLocalCard reads a card file and its owner-only details without the
 // shared overlay: placement, title and runtime may lag the peer store.
 func (s *Store) readLocalCard(path string) (model.Card, error) {
-	var item model.Card
-	body, readErr := home.ReadMarkdown(path, &item)
-	if readErr != nil {
-		return model.Card{}, readErr
-	}
-	item.InitialPrompt = body
-	if item.Scope == "" {
-		if item.BoardID == "" {
-			item.Scope = model.ConversationScopeChat
-		} else {
-			item.Scope = model.ConversationScopeBoard
-		}
-	}
-	item.WorkspaceMode, readErr = NormalizeWorkspaceMode(item.WorkspaceMode)
-	if readErr != nil {
-		return model.Card{}, readErr
+	item, err := s.readLocalCardRaw(path)
+	if err != nil {
+		return model.Card{}, err
 	}
 	// Owner-only details live in other aggregates (workspace, pull request,
 	// transcript), which the composition root connects.
@@ -351,6 +344,13 @@ func (s *Store) OwnedCards(ctx context.Context) ([]model.Card, error) {
 }
 
 func (s *Store) ListCards(filter CardFilter) ([]model.Card, error) {
+	if !filter.IncludeArchived {
+		snap, err := s.loadDirectory(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		return filterCardsFromSnap(snap, filter)
+	}
 	projectID, boardID := "", ""
 	activeProjects := map[string]bool{}
 	if filter.Project != "" {
@@ -361,11 +361,7 @@ func (s *Store) ListCards(filter CardFilter) ([]model.Card, error) {
 		projectID = project.ID
 	}
 	if filter.Board != "" {
-		resolve := s.ResolveBoard
-		if filter.IncludeArchived {
-			resolve = s.ResolveArchiveBoard
-		}
-		board, err := resolve(projectID, filter.Board)
+		board, err := s.ResolveArchiveBoard(projectID, filter.Board)
 		if err != nil {
 			return nil, err
 		}
@@ -382,16 +378,14 @@ func (s *Store) ListCards(filter CardFilter) ([]model.Card, error) {
 			}
 		}
 	}
-	items, err := s.ListAllCards(filter.IncludeArchived)
+	items, err := s.ListAllCards(true)
 	if err != nil {
 		return nil, err
 	}
+	laneLower := strings.ToLower(filter.Lane)
 	result := make([]model.Card, 0, len(items))
 	for _, item := range items {
-		if projectID == "" && !activeProjects[item.ProjectID] || projectID != "" && item.ProjectID != projectID || boardID != "" && item.BoardID != boardID || filter.Scope != "" && item.Scope != filter.Scope || filter.Lane != "" && item.Lane != strings.ToLower(filter.Lane) || filter.Runtime != "" && item.Runtime != filter.Runtime {
-			continue
-		}
-		if item.Archived && !filter.IncludeArchived {
+		if projectID == "" && !activeProjects[item.ProjectID] || projectID != "" && item.ProjectID != projectID || boardID != "" && item.BoardID != boardID || filter.Scope != "" && item.Scope != filter.Scope || filter.Lane != "" && item.Lane != laneLower || filter.Runtime != "" && item.Runtime != filter.Runtime {
 			continue
 		}
 		if filter.Label != "" && !containsString(item.LabelIDs, filter.Label) {
@@ -412,6 +406,89 @@ func (s *Store) ListCards(filter CardFilter) ([]model.Card, error) {
 		result = result[:filter.Limit]
 	}
 	return result, nil
+}
+
+func resolveBoardFromSnap(snap *directorySnapshot, projectID, ref string) (model.Board, error) {
+	var boards []model.Board
+	if projectID != "" {
+		boards = snap.boardsByProject[projectID]
+	} else {
+		boards = make([]model.Board, 0, len(snap.activeBoards))
+		for _, item := range snap.activeBoards {
+			if snap.activeProjectSet[item.ProjectID] {
+				boards = append(boards, item)
+			}
+		}
+	}
+	if ref == "" && len(boards) == 1 {
+		return boards[0], nil
+	}
+	for _, item := range boards {
+		if home.MatchRef(ref, item.ID, item.Name) {
+			return item, nil
+		}
+	}
+	return model.Board{}, fmt.Errorf("board %q: %w", ref, home.ErrNotFound)
+}
+
+func filterCardsFromSnap(snap *directorySnapshot, filter CardFilter) ([]model.Card, error) {
+	projectID, boardID := "", ""
+	if filter.Project != "" {
+		project, err := resolveProject(snap.activeProjects, snap.canonicalProjectRef(filter.Project))
+		if err != nil {
+			return nil, err
+		}
+		projectID = project.ID
+	}
+	if filter.Board != "" {
+		board, err := resolveBoardFromSnap(snap, projectID, filter.Board)
+		if err != nil {
+			return nil, err
+		}
+		boardID = board.ID
+	}
+	var buckets [][]model.Card
+	if projectID != "" {
+		switch filter.Scope {
+		case model.ConversationScopeBoard:
+			buckets = [][]model.Card{snap.activeCardsByProject[projectID]}
+		case model.ConversationScopeChat:
+			buckets = [][]model.Card{snap.activeChatsByProject[projectID]}
+		default:
+			buckets = [][]model.Card{snap.activeCardsByProject[projectID], snap.activeChatsByProject[projectID]}
+		}
+	} else {
+		buckets = [][]model.Card{snap.activeCards}
+	}
+	laneLower := strings.ToLower(filter.Lane)
+	matched := make([]model.Card, 0)
+	for _, bucket := range buckets {
+		for _, item := range bucket {
+			if projectID == "" && !snap.activeProjectSet[item.ProjectID] || projectID != "" && item.ProjectID != projectID || boardID != "" && item.BoardID != boardID || filter.Scope != "" && item.Scope != filter.Scope || filter.Lane != "" && item.Lane != laneLower || filter.Runtime != "" && item.Runtime != filter.Runtime {
+				continue
+			}
+			if item.Archived {
+				continue
+			}
+			if filter.Label != "" && !containsString(item.LabelIDs, filter.Label) {
+				continue
+			}
+			if filter.Query != "" && !containsFold(item.Title+"\n"+item.InitialPrompt+"\n"+item.Summary, filter.Query) {
+				continue
+			}
+			matched = append(matched, item)
+		}
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].Lane != matched[j].Lane {
+			return matched[i].Lane < matched[j].Lane
+		}
+		return matched[i].Position < matched[j].Position
+	})
+	if filter.Limit > 0 && len(matched) > filter.Limit {
+		matched = matched[:filter.Limit]
+	}
+	return cloneCards(matched), nil
 }
 
 func (s *Store) ResolveCard(ref string) (model.Card, error) {
@@ -743,39 +820,26 @@ func (s *Store) doneCardsDueForArchive(now time.Time) ([]model.Card, error) {
 }
 
 func (s *Store) doneCardsEligibleForArchive(now time.Time, activeCards map[string]bool) ([]model.Card, error) {
-	projects, err := s.listProjects()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	activeProjects := make(map[string]bool, len(projects))
-	for _, project := range projects {
-		if !project.Archived {
-			activeProjects[project.ID] = true
-		}
-	}
-	boards, err := s.listBoards()
-	if err != nil {
-		return nil, err
-	}
-	delays := make(map[string]time.Duration, len(boards))
-	for _, board := range boards {
-		if delay, enabled := doneArchiveDelay(board.DoneArchivePolicy); enabled && activeProjects[board.ProjectID] {
-			delays[board.ID] = delay
-		}
-	}
-	if len(delays) == 0 {
+	if len(snap.autoArchiveDelays) == 0 {
 		return []model.Card{}, nil
 	}
-	cards, err := s.ListAllCards(false)
+	identity, err := s.replica.PeerIdentity()
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []model.Card{}, nil
+		}
 		return nil, err
 	}
 	due := make([]model.Card, 0)
-	for _, card := range cards {
-		if s.RequireLocalCard(card) != nil {
+	for _, card := range snap.activeCards {
+		if card.OwnerDaemonID != identity.DaemonID {
 			continue
 		}
-		delay, enabled := delays[card.BoardID]
+		delay, enabled := snap.autoArchiveDelays[card.BoardID]
 		if !enabled || card.Scope != model.ConversationScopeBoard || card.Lane != model.LaneDone || card.Archived || card.DoneArchiveExempt || activeCards[card.ID] || model.RuntimeHoldsTurn(card.Runtime) {
 			continue
 		}
@@ -786,7 +850,7 @@ func (s *Store) doneCardsEligibleForArchive(now time.Time, activeCards map[strin
 		if parseErr != nil || now.Before(phaseChangedAt.Add(delay)) {
 			continue
 		}
-		due = append(due, card)
+		due = append(due, cloneCard(card))
 	}
 	return due, nil
 }

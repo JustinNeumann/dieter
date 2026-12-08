@@ -35,59 +35,11 @@ func (s *Store) writeProject(project model.Project, effects ...replica.Effect) e
 	if err = replica.ApplyFields(&data, identity, "project", project.ID, project.SharedBase, next); err != nil {
 		return err
 	}
-	return s.replica.WritePeerState(identity.Account, data, effects...)
-}
-func (s *Store) sharedProjects() ([]model.Project, error) {
-	_, data, err := s.replica.Snapshot()
-	defer data.Close()
-	if err != nil {
-		return nil, err
+	if err = s.replica.WritePeerState(identity.Account, data, effects...); err != nil {
+		return err
 	}
-	checkouts, err := s.checkoutsFrom(data)
-	if err != nil {
-		return nil, err
-	}
-	projects := []model.Project{}
-	for _, id := range replica.EntityIDs(data, "project", "identity") {
-		if CanonicalProjectID(data, id) != id {
-			continue
-		}
-		fields, conflicts := replica.EntityFields(data, "project", id)
-		if len(fields["name"]) == 0 || len(fields["archived"]) == 0 {
-			continue
-		}
-		var project model.Project
-		if err = replica.DecodeFields(fields, &project); err != nil {
-			return nil, err
-		}
-		project.SharedBase, project.ConflictKeys = fields, conflicts
-		for _, checkout := range checkouts {
-			if checkout.ProjectID == id {
-				project.Checkouts = append(project.Checkouts, checkout)
-			}
-		}
-		var local []model.Checkout
-		for _, checkout := range project.Checkouts {
-			if checkout.Path != "" && !checkout.Detached {
-				local = append(local, checkout)
-			}
-		}
-		if len(local) == 1 {
-			project.Path = local[0].Path
-			project.ValidationCommands = local[0].ValidationCommands
-		}
-		if project.UpdatedAt == "" {
-			project.UpdatedAt = project.CreatedAt
-		}
-		projects = append(projects, project)
-	}
-	sort.Slice(projects, func(i, j int) bool {
-		if projects[i].Name == projects[j].Name {
-			return projects[i].ID < projects[j].ID
-		}
-		return strings.ToLower(projects[i].Name) < strings.ToLower(projects[j].Name)
-	})
-	return projects, data.Err()
+	s.noteLocalWrite()
+	return nil
 }
 func (s *Store) writeBoard(board model.Board) error {
 	identity, err := s.replica.WriterIdentity()
@@ -131,57 +83,11 @@ func (s *Store) writeBoard(board model.Board) error {
 			return err
 		}
 	}
-	return s.replica.SavePeerData(identity.Account, data)
-}
-func (s *Store) sharedBoards() ([]model.Board, error) {
-	_, data, err := s.replica.Snapshot()
-	defer data.Close()
-	if err != nil {
-		return nil, err
+	if err = s.replica.SavePeerData(identity.Account, data); err != nil {
+		return err
 	}
-	result := []model.Board{}
-	references := boardReferenceIndex(data)
-	labelIDs := replica.EntityIDs(data, "label", "identity")
-	for _, id := range replica.EntityIDs(data, "board", "identity") {
-		fields, conflicts := replica.EntityFields(data, "board", id)
-		var board model.Board
-		if err = replica.DecodeFields(fields, &board); err != nil {
-			return nil, err
-		}
-		board.ProjectID = CanonicalProjectID(data, board.ProjectID)
-		if !sharedEntityReady(data, "project", board.ProjectID) || len(fields["name"]) == 0 || len(fields["workflow"]) == 0 {
-			continue
-		}
-		projectBoardRetirement(&board, data.Record(crdt.Key("board", id+".retired")), references[id])
-		for _, labelID := range labelIDs {
-			labelFields, lc := replica.EntityFields(data, "label", labelID)
-			var label struct {
-				model.Label
-				BoardID string `json:"boardId"`
-				Deleted bool   `json:"deleted"`
-			}
-			if err = replica.DecodeFields(labelFields, &label); err != nil {
-				return nil, err
-			}
-			if label.BoardID == id && !label.Deleted {
-				board.Labels = append(board.Labels, label.Label)
-				conflicts = append(conflicts, lc...)
-			}
-		}
-		fields["labels"] = replica.RawValue(board.Labels)
-		board.SharedBase, board.ConflictKeys = fields, conflicts
-		if board.UpdatedAt == "" {
-			board.UpdatedAt = board.CreatedAt
-		}
-		result = append(result, hydrateBoard(board))
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Name == result[j].Name {
-			return result[i].ID < result[j].ID
-		}
-		return result[i].Name < result[j].Name
-	})
-	return result, data.Err()
+	s.noteLocalWrite()
+	return nil
 }
 
 func (s *Store) checkoutsFrom(data replica.PeerData) ([]model.Checkout, error) {
@@ -192,8 +98,7 @@ func (s *Store) checkoutsFrom(data replica.PeerData) ([]model.Checkout, error) {
 		if err := json.Unmarshal(fields["registration"], &checkout); err != nil {
 			return nil, err
 		}
-		var local model.Checkout
-		if err := home.ReadJSON(filepath.Join(s.home.Root, "checkouts", id+".json"), &local); err == nil && local.DaemonID == checkout.DaemonID {
+		if local, ok := s.readLocalCheckout(id); ok && local.DaemonID == checkout.DaemonID {
 			checkout.Path = local.Path
 			checkout.ValidationCommands = local.ValidationCommands
 		}
@@ -203,7 +108,7 @@ func (s *Store) checkoutsFrom(data replica.PeerData) ([]model.Checkout, error) {
 	return result, data.Err()
 }
 func (s *Store) ListCheckouts(projectID string) ([]model.Checkout, error) {
-	_, data, err := s.replica.Snapshot()
+	_, data, err := s.replica.ListSnapshot()
 	defer data.Close()
 	if err != nil {
 		return nil, err
@@ -330,7 +235,11 @@ func (s *Store) publishCheckout(checkout model.Checkout, effects ...replica.Effe
 		return err
 	}
 	effects = append([]replica.Effect{{Path: "checkouts/" + checkout.ID + ".json", Value: replica.RawValue(checkout)}}, effects...)
-	return s.replica.WritePeerState(identity.Account, data, effects...)
+	if err = s.replica.WritePeerState(identity.Account, data, effects...); err != nil {
+		return err
+	}
+	s.noteLocalWrite()
+	return nil
 }
 
 // RehomeCheckouts re-registers this machine's working trees after it enrolled
@@ -383,6 +292,7 @@ func (s *Store) RehomeCheckouts() ([]model.Checkout, error) {
 			if err := s.replica.WritePeerState(identity.Account, data, stale); err != nil {
 				return result, err
 			}
+			s.noteLocalWrite()
 			continue
 		}
 		next := model.Checkout{ID: home.NewID("co_"), ProjectID: c.ProjectID, DaemonID: identity.DaemonID, Name: c.Name, Path: c.Path, ValidationCommands: c.ValidationCommands}
@@ -473,7 +383,11 @@ func (s *Store) publishCard(card model.Card, effects ...replica.Effect) error {
 			return err
 		}
 	}
-	return s.replica.WritePeerState(identity.Account, data, effects...)
+	if err = s.replica.WritePeerState(identity.Account, data, effects...); err != nil {
+		return err
+	}
+	s.noteLocalWrite()
+	return nil
 }
 func SharedCard(data replica.PeerData, id string, local model.Card) (model.Card, bool, error) {
 	fields, conflicts := replica.EntityFields(data, "item", id)
@@ -568,7 +482,11 @@ func (s *Store) AdoptOwnerRecord(kind, entity string, old, next replica.PeerIden
 		return err
 	}
 	checkout.DaemonID = next.DaemonID
-	return home.WriteJSON(path, checkout)
+	if err := home.WriteJSON(path, checkout); err != nil {
+		return err
+	}
+	s.noteLocalWrite()
+	return nil
 }
 
 // Returned models carry the newly committed causal baseline, allowing another

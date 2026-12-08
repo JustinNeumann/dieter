@@ -11,6 +11,7 @@ import (
 	"github.com/dbpprt/dieter/internal/model"
 	"github.com/dbpprt/dieter/internal/replication/schema"
 	"github.com/dbpprt/dieter/internal/store/home"
+	"github.com/dbpprt/dieter/internal/store/replica"
 )
 
 // Agent channels are account-wide: each daemon publishes the messages posted
@@ -44,6 +45,11 @@ type channelReplication struct {
 	pins map[string]bool
 	// claims is the last published claims fingerprint and time per project.
 	claims map[string]publishedClaims
+	// ingestedRev skips idle SQLite scans when the replica has not advanced
+	// and the previous pass left no deferred records to retry.
+	ingestedRev   replica.Revision
+	ingestedValid bool
+	ingestRetried bool
 }
 
 type publishedClaims struct {
@@ -150,9 +156,31 @@ func (s *Service) SyncChannels() {
 	s.publishDueReceipts(origin)
 	s.publishDuePins(origin)
 	s.publishClaims(origin)
-	s.ingestChannelMessages(origin)
-	s.ingestChannelReceipts(origin)
-	s.ingestChannelPins(origin)
+	rev, revErr := s.Store.Replica.CurrentRevision()
+	if revErr == nil {
+		s.channels.mu.Lock()
+		skip := s.channels.replication.ingestedValid && s.channels.replication.ingestedRev == rev
+		if !skip {
+			s.channels.replication.ingestRetried = false
+		}
+		s.channels.mu.Unlock()
+		if skip {
+			return
+		}
+	}
+	ok := s.ingestChannelMessages(origin)
+	ok = s.ingestChannelReceipts(origin) && ok
+	ok = s.ingestChannelPins(origin) && ok
+	if revErr == nil && ok {
+		if after, afterErr := s.Store.Replica.CurrentRevision(); afterErr == nil && after == rev {
+			s.channels.mu.Lock()
+			if !s.channels.replication.ingestRetried {
+				s.channels.replication.ingestedRev = rev
+				s.channels.replication.ingestedValid = true
+			}
+			s.channels.mu.Unlock()
+		}
+	}
 }
 
 func (s *Service) publishDueReceipts(origin string) {
@@ -258,7 +286,7 @@ func (s *Service) changedRecord(namespace, key, revision string) bool {
 	return true
 }
 
-func (s *Service) ingestChannelMessages(origin string) {
+func (s *Service) ingestChannelMessages(origin string) bool {
 	var arrived []model.ChannelMessage
 	// A project that has not replicated here yet is retried on later passes.
 	projects := map[string]bool{}
@@ -309,15 +337,18 @@ func (s *Service) ingestChannelMessages(origin string) {
 	for _, message := range arrived {
 		s.dispatchChannelMessage(message, message.Wake)
 	}
+	return err == nil
 }
 
 func (s *Service) forgetRecord(namespace, key string) {
 	s.channels.mu.Lock()
 	delete(s.channels.replication.seen, namespace+"/"+key)
+	s.channels.replication.ingestRetried = true
+	s.channels.replication.ingestedValid = false
 	s.channels.mu.Unlock()
 }
 
-func (s *Service) ingestChannelReceipts(origin string) {
+func (s *Service) ingestChannelReceipts(origin string) bool {
 	err := s.Store.KV.EachChannel(schema.ChannelReceiptNamespace, "", func(key, revision string, value []byte) error {
 		if !s.changedRecord(schema.ChannelReceiptNamespace, key, revision) {
 			return nil
@@ -342,12 +373,13 @@ func (s *Service) ingestChannelReceipts(origin string) {
 	if err != nil {
 		slog.Warn("agent channel receipts unavailable", "error", err)
 	}
+	return err == nil
 }
 
 // ingestChannelPins applies other daemons' pin changes; the newest change of
 // a message wins. A pin can arrive before its message, so a record with
 // missing messages is read again on the next pass.
-func (s *Service) ingestChannelPins(origin string) {
+func (s *Service) ingestChannelPins(origin string) bool {
 	err := s.Store.KV.EachChannel(schema.ChannelPinsNamespace, "", func(key, revision string, value []byte) error {
 		parts := schema.SplitChannelKey(key)
 		if len(parts) != 2 || parts[1] == origin || !s.changedRecord(schema.ChannelPinsNamespace, key, revision) {
@@ -376,6 +408,7 @@ func (s *Service) ingestChannelPins(origin string) {
 	if err != nil {
 		slog.Warn("agent channel pins unavailable", "error", err)
 	}
+	return err == nil
 }
 
 // remoteChannelClaims returns other daemons' live claims of a project (all

@@ -507,34 +507,119 @@ func (s *Store) ListChangeComments(cardRef string) ([]model.ChangeComment, error
 	return result, nil
 }
 
+func sameFileInfo(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 // WorkspaceSummary is the card-facing summary of a conversation's workspace,
 // or nil when it has none.
 func (s *Store) WorkspaceSummary(cardID string) *model.WorkspaceSummary {
+	path := filepath.Join(s.home.WorkspaceDir(), cardID+".json")
+	info, err := os.Stat(path)
+	if err != nil {
+		s.summaryMu.Lock()
+		delete(s.workspaceSummaries, cardID)
+		s.summaryMu.Unlock()
+		return nil
+	}
+	s.summaryMu.Lock()
+	if entry, ok := s.workspaceSummaries[cardID]; ok && sameFileInfo(entry.info, info) {
+		s.summaryClock++
+		entry.used = s.summaryClock
+		s.workspaceSummaries[cardID] = entry
+		value := entry.value
+		s.summaryMu.Unlock()
+		return &value
+	}
+	s.summaryMu.Unlock()
+
 	var workspace model.Workspace
-	if home.ReadJSON(filepath.Join(s.home.WorkspaceDir(), cardID+".json"), &workspace) != nil {
+	if home.ReadJSON(path, &workspace) != nil {
 		return nil
 	}
 	workspace.Mode, _ = kanban.NormalizeWorkspaceMode(workspace.Mode)
-	return &model.WorkspaceSummary{
+	summary := model.WorkspaceSummary{
 		Mode: workspace.Mode, State: workspace.State, Branch: workspace.Branch, BaseBranch: workspace.BaseBranch,
 		Revision: workspace.Revision, HeadSHA: workspace.HeadSHA, BaseSHA: workspace.CurrentBaseSHA,
 		CurrentOperationID: workspace.CurrentOperationID, Dirty: workspace.Dirty, Conflicted: workspace.State == model.WorkspaceStateConflicted,
 		Ahead: workspace.Ahead, Behind: workspace.Behind, ChangedFiles: workspace.ChangedFiles,
 		Additions: workspace.Additions, Deletions: workspace.Deletions, SizeBytes: workspace.SizeBytes, LastRefreshedAt: workspace.UpdatedAt,
 	}
+	if after, statErr := os.Stat(path); statErr == nil && sameFileInfo(info, after) {
+		s.summaryMu.Lock()
+		if s.workspaceSummaries == nil {
+			s.workspaceSummaries = make(map[string]workspaceSummaryEntry)
+		}
+		if _, exists := s.workspaceSummaries[cardID]; !exists && len(s.workspaceSummaries) >= maxSummaryCacheEntries {
+			oldest := ""
+			age := ^uint64(0)
+			for key, entry := range s.workspaceSummaries {
+				if entry.used < age {
+					oldest, age = key, entry.used
+				}
+			}
+			delete(s.workspaceSummaries, oldest)
+		}
+		s.summaryClock++
+		s.workspaceSummaries[cardID] = workspaceSummaryEntry{info: info, value: summary, used: s.summaryClock}
+		s.summaryMu.Unlock()
+	}
+	return &summary
 }
 
 // PullRequestSummary is the card-facing summary of a conversation's pull
 // request, or nil when it has none.
 func (s *Store) PullRequestSummary(cardID string) *model.PullRequestSummary {
-	var pullRequest model.PullRequest
-	if home.ReadJSON(filepath.Join(s.home.PullRequestDir(), cardID+".json"), &pullRequest) != nil {
+	path := filepath.Join(s.home.PullRequestDir(), cardID+".json")
+	info, err := os.Stat(path)
+	if err != nil {
+		s.summaryMu.Lock()
+		delete(s.prSummaries, cardID)
+		s.summaryMu.Unlock()
 		return nil
 	}
-	return &model.PullRequestSummary{
+	s.summaryMu.Lock()
+	if entry, ok := s.prSummaries[cardID]; ok && sameFileInfo(entry.info, info) {
+		s.summaryClock++
+		entry.used = s.summaryClock
+		s.prSummaries[cardID] = entry
+		value := entry.value
+		s.summaryMu.Unlock()
+		return &value
+	}
+	s.summaryMu.Unlock()
+
+	var pullRequest model.PullRequest
+	if home.ReadJSON(path, &pullRequest) != nil {
+		return nil
+	}
+	summary := model.PullRequestSummary{
 		Provider: pullRequest.Provider, Number: pullRequest.Number, URL: pullRequest.URL, State: pullRequest.State,
 		ReviewDecision: pullRequest.ReviewDecision, ChecksState: pullRequest.ChecksState,
 		Mergeable: pullRequest.Mergeable, Draft: pullRequest.Draft, HeadSHA: pullRequest.HeadSHA,
 		BaseSHA: pullRequest.BaseSHA, UpdatedAt: pullRequest.LastSyncedAt,
 	}
+	if after, statErr := os.Stat(path); statErr == nil && sameFileInfo(info, after) {
+		s.summaryMu.Lock()
+		if s.prSummaries == nil {
+			s.prSummaries = make(map[string]prSummaryEntry)
+		}
+		if _, exists := s.prSummaries[cardID]; !exists && len(s.prSummaries) >= maxSummaryCacheEntries {
+			oldest := ""
+			age := ^uint64(0)
+			for key, entry := range s.prSummaries {
+				if entry.used < age {
+					oldest, age = key, entry.used
+				}
+			}
+			delete(s.prSummaries, oldest)
+		}
+		s.summaryClock++
+		s.prSummaries[cardID] = prSummaryEntry{info: info, value: summary, used: s.summaryClock}
+		s.summaryMu.Unlock()
+	}
+	return &summary
 }

@@ -367,6 +367,10 @@ func (s *Service) MergeCard(source, target string) (model.Card, error) {
 }
 
 func (s *Service) startNextQueued(cardID string) {
+	hasQueue, err := s.Store.Conversations.HasQueuedMessages(cardID)
+	if err != nil || !hasQueue {
+		return
+	}
 	conversation, err := s.Store.Conversations.Get(cardID)
 	if err != nil || len(conversation.Queue) == 0 {
 		return

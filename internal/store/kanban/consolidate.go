@@ -93,5 +93,6 @@ func (s *Store) ConsolidateProject(sourceRef, destinationRef string) (model.Proj
 	if err = s.replica.SavePeerData(identity.Account, data); err != nil {
 		return model.Project{}, err
 	}
+	s.noteLocalWrite()
 	return s.ResolveProject(destination.ID)
 }

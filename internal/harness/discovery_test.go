@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +31,9 @@ func (c *Catalog) expireDiscoveryCache() {
 	c.mu.Lock()
 	c.discoveryUpdated = time.Time{}
 	c.mu.Unlock()
+	c.providerMu.Lock()
+	clear(c.providerState)
+	c.providerMu.Unlock()
 }
 
 func TestRefreshCatalogRetainsLastKnownGoodProviderModels(t *testing.T) {
@@ -405,5 +409,224 @@ func TestMergeDiscoveredCatalogSurvivesAnEmptyDiscovery(t *testing.T) {
 	merged := mergeDiscoveredAdapter(adapter, nil)
 	if merged.DefaultModel != "default" || len(merged.Models) != 0 || merged.Effort != nil {
 		t.Fatalf("unexpected merged adapter: %#v", merged)
+	}
+}
+
+func TestParseAntigravityModelsHandlesSingleTabAndAllEffortSuffixes(t *testing.T) {
+	// Non-TTY `agy models` prints `<id>\t<name>` with a single tab delimiter.
+	modelsOut := []byte(
+		"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n" +
+			"claude-opus-5-5-max\tClaude Opus 5.5 (Max)\n" +
+			"gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n" +
+			"gemini-4-argon\tGemini 4 Argon\n",
+	)
+	helpOut := []byte("  --effort  Reasoning effort (low|medium|high|xhigh|max)\n")
+	models, err := parseAntigravityModels(modelsOut, helpOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 4 {
+		t.Fatalf("models count=%d, want 4: %#v", len(models), models)
+	}
+	if models[0].ID != "gemini-4-neon-xhigh" || models[0].DefaultEffort != "xhigh" || strings.Join(models[0].Efforts, ",") != "xhigh" {
+		t.Fatalf("unexpected xhigh model: %#v", models[0])
+	}
+	if models[1].ID != "claude-opus-5-5-max" || models[1].DefaultEffort != "max" || strings.Join(models[1].Efforts, ",") != "max" {
+		t.Fatalf("unexpected max model: %#v", models[1])
+	}
+	if models[2].ID != "gemini-3.8-flash-high" || models[2].DefaultEffort != "high" || strings.Join(models[2].Efforts, ",") != "high" {
+		t.Fatalf("unexpected high model: %#v", models[2])
+	}
+	if models[3].ID != "gemini-4-argon" || models[3].DefaultEffort != "" || strings.Join(models[3].Efforts, ",") != "low,medium,high,xhigh,max" {
+		t.Fatalf("unexpected base model: %#v", models[3])
+	}
+}
+
+func TestDiscoverAntigravityModelsSkipsHelpWhenAllModelsHaveFixedSuffixes(t *testing.T) {
+	catalog := StaticCatalog(false)
+	var commands []string
+	catalog.runDiscovery = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		commands = append(commands, name+" "+strings.Join(args, " "))
+		if name == "agy" && len(args) == 1 && args[0] == "models" {
+			return []byte("gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"), nil
+		}
+		t.Fatalf("unexpected command: %s %v", name, args)
+		return nil, nil
+	}
+	models, err := catalog.discoverAntigravityModels(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || len(commands) != 1 || commands[0] != "agy models" {
+		t.Fatalf("models=%#v commands=%v", models, commands)
+	}
+
+	// When a model lacks a fixed effort suffix, `agy --help` is consulted once.
+	commands = nil
+	catalog.runDiscovery = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		commands = append(commands, name+" "+strings.Join(args, " "))
+		if len(args) == 1 && args[0] == "models" {
+			return []byte("gemini-4-argon\tGemini 4 Argon\n"), nil
+		}
+		return []byte("  --effort  Effort level (low|high|max)\n"), nil
+	}
+	models, err = catalog.discoverAntigravityModels(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) != 2 || commands[1] != "agy --help" || strings.Join(models[0].Efforts, ",") != "low,high,max" {
+		t.Fatalf("models=%#v commands=%v", models, commands)
+	}
+}
+
+func TestRefreshCatalogCachesResultsAndDeduplicatesConcurrentCallers(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	catalog := discoveryTestCatalog(t, func(ctx context.Context, _ string) ([]Model, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []Model{{ID: "dynamic/model", Name: "Dynamic model"}}, nil
+	})
+	catalog.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+
+	// Cancel the first caller mid-flight; the shared refresh must continue and
+	// populate the cache for concurrent and subsequent callers.
+	shortCtx, cancelShort := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		catalog.Refresh(shortCtx)
+	}()
+	<-started
+	go func() {
+		defer wg.Done()
+		catalog.Refresh(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		catalog.Refresh(context.Background())
+	}()
+	cancelShort()
+	close(release)
+	wg.Wait()
+
+	if calls.Load() != 1 {
+		t.Fatalf("concurrent Refresh calls triggered %d discoveries, want 1", calls.Load())
+	}
+
+	// Repeated calls within discoveryTTL must hit the cache.
+	mu.Lock()
+	clock = clock.Add(discoveryTTL - time.Second)
+	mu.Unlock()
+	for range 5 {
+		catalog.Refresh(context.Background())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("cached Refresh calls triggered %d discoveries, want 1", calls.Load())
+	}
+	if _, _, err := catalog.ResolveSelection("dynamic", "dynamic/model"); err != nil {
+		t.Fatalf("cached model missing after canceled first caller: %v", err)
+	}
+
+	// Advancing past discoveryTTL refreshes once.
+	mu.Lock()
+	clock = clock.Add(2 * time.Second)
+	mu.Unlock()
+	catalog.Refresh(context.Background())
+	if calls.Load() != 2 {
+		t.Fatalf("expired Refresh triggered %d discoveries, want 2", calls.Load())
+	}
+}
+
+func TestResolveSelectionWithRefreshCooldownAndFailureBackoff(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	fail := true
+
+	catalog := discoveryTestCatalog(t, func(context.Context, string) ([]Model, error) {
+		calls.Add(1)
+		mu.Lock()
+		shouldFail := fail
+		mu.Unlock()
+		if shouldFail {
+			return nil, errors.New("cli failed")
+		}
+		return []Model{{ID: "dynamic/model", Name: "Dynamic model"}}, nil
+	})
+	catalog.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+
+	// Repeated failures within discoveryFailureTTL must not re-spawn subprocesses.
+	for range 5 {
+		_, _, err := catalog.ResolveSelectionWithRefresh(context.Background(), "dynamic", "dynamic/model")
+		if !errors.Is(err, ErrCatalogUnavailable) {
+			t.Fatalf("err=%v, want ErrCatalogUnavailable", err)
+		}
+		mu.Lock()
+		clock = clock.Add(16 * time.Second)
+		mu.Unlock()
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("failure retry storm ran %d discoveries within backoff, want 1", calls.Load())
+	}
+
+	// Once failure backoff expires, discovery retries and recovers.
+	mu.Lock()
+	fail = false
+	clock = clock.Add(discoveryFailureTTL)
+	mu.Unlock()
+	_, model, err := catalog.ResolveSelectionWithRefresh(context.Background(), "dynamic", "dynamic/model")
+	if err != nil || model.ID != "dynamic/model" {
+		t.Fatalf("recovery failed: model=%#v err=%v", model, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls=%d, want 2", calls.Load())
+	}
+
+	// A full Refresh right after targeted discovery must skip the fresh provider.
+	catalog.Refresh(context.Background())
+	if calls.Load() != 2 {
+		t.Fatalf("full Refresh re-discovered fresh provider: calls=%d, want 2", calls.Load())
+	}
+
+	// Repeated misses for an unknown model within targetedRefreshCooldown must
+	// not re-spawn discovery.
+	for range 4 {
+		_, _, err = catalog.ResolveSelectionWithRefresh(context.Background(), "dynamic", "dynamic/does-not-exist")
+		if err == nil {
+			t.Fatal("expected unknown model error")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("unknown model miss bypassed cooldown: calls=%d, want 2", calls.Load())
+	}
+
+	// After targetedRefreshCooldown expires, targeted refresh tries again.
+	mu.Lock()
+	clock = clock.Add(targetedRefreshCooldown + time.Second)
+	mu.Unlock()
+	_, _, _ = catalog.ResolveSelectionWithRefresh(context.Background(), "dynamic", "dynamic/does-not-exist")
+	if calls.Load() != 3 {
+		t.Fatalf("calls after cooldown=%d, want 3", calls.Load())
 	}
 }

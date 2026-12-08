@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -25,7 +26,7 @@ const maxPeerSnapshots = 64
 
 // Projections over every card read the whole replica from memory up to this
 // size; larger replicas keep the bounded pages.
-const listSnapshotMaxBytes = 16 << 20
+const listSnapshotMaxBytes = 64 << 20
 
 // A view reads bounded pages at one replica revision. Domain readers pin a
 // snapshot; writer views check the revision between reads while holding the
@@ -43,6 +44,39 @@ type peerView struct {
 	shared   *snapshotRecordCache
 	account  string
 	queries  int
+}
+
+func (s *Store) peerReadDatabase(account string) (*sql.DB, error) {
+	s.peerDBMu.Lock()
+	defer s.peerDBMu.Unlock()
+	if s.peerReadDBs == nil {
+		s.peerReadDBs = map[string]*sql.DB{}
+	}
+	if db := s.peerReadDBs[account]; db != nil {
+		return db, nil
+	}
+	query := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "cache_size(-4096)", "busy_timeout(10000)"}}
+	dsn := (&url.URL{Scheme: "file", Path: s.peerPath(account), RawQuery: query.Encode()}).String()
+	db, err := home.OpenSQLite(dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxIdleConns(4)
+	s.peerReadDBs[account] = db
+	return db, nil
+}
+
+func (s *Store) existingPeerReadDatabase(account string) (*sql.DB, error) {
+	s.peerDBMu.Lock()
+	db := s.peerReadDBs[account]
+	s.peerDBMu.Unlock()
+	if db != nil {
+		return db, nil
+	}
+	if _, err := os.Stat(s.peerPath(account)); err != nil {
+		return nil, err
+	}
+	return s.peerReadDatabase(account)
 }
 
 // Domain projections pin an MVCC snapshot so an unrelated streamed update cannot
@@ -67,22 +101,7 @@ func (s *Store) OpenPeerSnapshot(account string) (PeerData, error) {
 		<-s.peerSnapshotSlots
 	}
 	data := PeerData{view: v, State: crdt.State{Records: map[string]crdt.Record{}, Dirty: map[string]bool{}}}
-	s.peerDBMu.Lock()
-	if s.peerReadDBs == nil {
-		s.peerReadDBs = map[string]*sql.DB{}
-	}
-	db := s.peerReadDBs[account]
-	var err error
-	if db == nil {
-		query := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "cache_size(-4096)", "busy_timeout(10000)"}}
-		dsn := (&url.URL{Scheme: "file", Path: s.peerPath(account), RawQuery: query.Encode()}).String()
-		db, err = home.OpenSQLite(dsn)
-		if err == nil {
-			db.SetMaxIdleConns(4)
-			s.peerReadDBs[account] = db
-		}
-	}
-	s.peerDBMu.Unlock()
+	db, err := s.peerReadDatabase(account)
 	if err == nil {
 		v.snapshot, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	}
@@ -132,6 +151,9 @@ func (d PeerData) Err() error {
 // Record returns one record of the view, or the zero record.
 func (d PeerData) Record(key string) crdt.Record {
 	if r, ok := d.Records[key]; ok {
+		if d.sharedReadOnly {
+			return cloneSnapshotRecord(r)
+		}
 		return r
 	}
 	if d.view == nil || d.view.err != nil {
@@ -236,6 +258,18 @@ func (d PeerData) Each(prefix string, visit func(crdt.Record) error) error {
 
 // EachMatching is Each restricted to keys that also end with suffix.
 func (d PeerData) EachMatching(prefix, suffix string, visit func(crdt.Record) error) error {
+	if d.view == nil && d.KeysByPrefix != nil && strings.HasSuffix(prefix, "/") && strings.HasPrefix(suffix, ".") {
+		for _, key := range d.KeysByPrefix[prefix+suffix[1:]] {
+			r := d.Records[key]
+			if d.sharedReadOnly {
+				r = cloneSnapshotRecord(r)
+			}
+			if err := visit(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	keys := make([]string, 0, len(d.Records))
 	for key := range d.Records {
 		if strings.HasPrefix(key, prefix) && strings.HasSuffix(key, suffix) {
@@ -245,7 +279,11 @@ func (d PeerData) EachMatching(prefix, suffix string, visit func(crdt.Record) er
 	sort.Strings(keys)
 	emitBefore := func(key string) error {
 		for len(keys) > 0 && (key == "" || keys[0] < key) {
-			if err := visit(d.Records[keys[0]]); err != nil {
+			r := d.Records[keys[0]]
+			if d.sharedReadOnly {
+				r = cloneSnapshotRecord(r)
+			}
+			if err := visit(r); err != nil {
 				return err
 			}
 			keys = keys[1:]
@@ -272,6 +310,9 @@ func (d PeerData) EachMatching(prefix, suffix string, visit func(crdt.Record) er
 				}
 				if len(keys) > 0 && keys[0] == key {
 					r = d.Records[key]
+					if d.sharedReadOnly {
+						r = cloneSnapshotRecord(r)
+					}
 					keys = keys[1:]
 				}
 				if err := visit(r); err != nil {
@@ -411,49 +452,4 @@ func recordSize(r crdt.Record) int {
 		n += 48 + (len(v.Value)+len(v.Provenance))*4/3 + 24*len(v.Clock)
 	}
 	return n
-}
-
-// materialize loads every record of a pinned domain snapshot into an indexed
-// in-memory state owned by the caller, or reports false when the replica holds
-// more than maxBytes. One ordered scan replaces the range and point reads that
-// a projection over every card issues for each card and its dependencies.
-func (d PeerData) materialize(maxBytes int64) (PeerData, bool, error) {
-	var state PeerData
-	d.view.read(func(tx *sql.Tx) error {
-		var size int64
-		if err := tx.QueryRow("SELECT record_bytes FROM peer_metadata WHERE id=1").Scan(&size); err != nil || size > maxBytes {
-			return err
-		}
-		rows, err := tx.Query("SELECT key,value FROM peer_records ORDER BY key")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		records := map[string]crdt.Record{}
-		for rows.Next() {
-			var key string
-			var raw []byte
-			if err = rows.Scan(&key, &raw); err != nil {
-				return err
-			}
-			var r crdt.Record
-			if r, err = decodePeerRecord(raw); err != nil {
-				return err
-			}
-			if key != crdt.Key(r.Kind, r.ID) {
-				return fault.New(fault.Invalid, "invalid peer record key")
-			}
-			records[key] = r
-		}
-		if err = rows.Err(); err != nil {
-			return err
-		}
-		state = PeerData{State: crdt.State{Records: records}, Epoch: d.view.epoch, Sequence: d.view.sequence}
-		return nil
-	})
-	if err := d.Err(); err != nil || state.Records == nil {
-		return PeerData{}, false, err
-	}
-	indexPeerData(&state)
-	return state, true, nil
 }

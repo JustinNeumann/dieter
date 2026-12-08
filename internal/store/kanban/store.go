@@ -9,6 +9,9 @@
 package kanban
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/dbpprt/dieter/internal/model"
 	"github.com/dbpprt/dieter/internal/store/home"
 	"github.com/dbpprt/dieter/internal/store/leases"
@@ -24,7 +27,15 @@ type Store struct {
 
 	globalStateMu       home.ContextMutex
 	globalStateSnapshot *model.State
-	globalStateRevision home.Revision
+	globalStateRevision directoryRevision
+
+	dirMu          sync.RWMutex
+	dirBuildMu     sync.Mutex
+	dirSnap        *directorySnapshot
+	localWriteSeq  atomic.Uint64
+	localCards     localCardCache
+	localCheckouts localCheckoutCache
+	archivedMerges archivedMergeCache
 }
 
 // New returns the directory on dir, its replica and its runtime leases.

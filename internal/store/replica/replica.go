@@ -9,6 +9,7 @@ package replica
 
 import (
 	"database/sql"
+	"os"
 	"sync"
 
 	"github.com/dbpprt/dieter/internal/store/home"
@@ -31,6 +32,12 @@ type Store struct {
 	peerHooks        Hooks
 	ownerKeyCache    ownerKeyCache
 	snapshotRecords  snapshotRecordCache
+	listCache        listSnapshotCache
+
+	identityMu   sync.Mutex
+	identityInfo os.FileInfo
+	identityVal  PeerIdentity
+
 	// listSnapshotMaxBytes bounds the replica size up to which ListSnapshot
 	// loads every record into memory.
 	listSnapshotMaxBytes int64

@@ -54,15 +54,17 @@ type localChanges struct {
 	advanced chan struct{}
 
 	// Inputs of the last refresh, so unchanged parts are not rebuilt.
-	scanned      bool
-	metadata     home.Revision
-	owned        []model.Card
-	checkouts    []model.Checkout
-	transcripts  map[string]string
-	mail         []*dieterv1.MailHeader
-	mailScanned  bool
-	mailRevision uint64
-	diagnosed    time.Time
+	scanned        bool
+	metadata       home.Revision
+	owned          []model.Card
+	ownedProtos    []*dieterv1.Card
+	checkouts      []model.Checkout
+	checkoutProtos []*dieterv1.Checkout
+	transcripts    map[string]string
+	mail           []*dieterv1.MailHeader
+	mailScanned    bool
+	mailRevision   uint64
+	diagnosed      time.Time
 }
 
 type localEntry struct {
@@ -128,14 +130,30 @@ func (l *localChanges) refresh(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		l.owned, l.checkouts, l.metadata, l.scanned = owned, checkouts, revision, true
+		ownedProtos := make([]*dieterv1.Card, len(owned))
+		for index, card := range owned {
+			ownedProtos[index] = protoOwnedCard(card)
+			if entry := l.entries["card/"+card.ID]; entry != nil && !entry.removed && proto.Equal(entry.card, ownedProtos[index]) {
+				ownedProtos[index] = entry.card
+			}
+		}
+		checkoutProtos := make([]*dieterv1.Checkout, len(checkouts))
+		for index, checkout := range checkouts {
+			checkoutProtos[index] = protoCheckout(checkout)
+			if entry := l.entries["checkout/"+checkout.ID]; entry != nil && !entry.removed && proto.Equal(entry.checkout, checkoutProtos[index]) {
+				checkoutProtos[index] = entry.checkout
+			}
+		}
+		l.owned, l.ownedProtos = owned, ownedProtos
+		l.checkouts, l.checkoutProtos = checkouts, checkoutProtos
+		l.metadata, l.scanned = revision, true
 	}
-	next := make(map[string]proto.Message, len(l.owned)*2+len(l.checkouts)+1)
-	for _, card := range l.owned {
-		next["card/"+card.ID] = protoOwnedCard(card)
+	next := make(map[string]proto.Message, len(l.ownedProtos)*2+len(l.checkoutProtos)+1)
+	for _, card := range l.ownedProtos {
+		next["card/"+card.GetId()] = card
 	}
-	for _, checkout := range l.checkouts {
-		next["checkout/"+checkout.ID] = protoCheckout(checkout)
+	for _, checkout := range l.checkoutProtos {
+		next["checkout/"+checkout.GetId()] = checkout
 	}
 	// A conversation is reread only when its files change. One that cannot be
 	// read is skipped until it changes again, so it never stalls the others.
@@ -211,10 +229,8 @@ func (l *localChanges) apply(next map[string]proto.Message) error {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if header, ok := next[key].(*dieterv1.MailHeader); ok {
-			if entry := l.entries[key]; entry != nil && !entry.removed && entry.mail == header {
-				continue
-			}
+		if entryUnchanged(l.entries[key], next[key]) {
+			continue
 		}
 		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(next[key])
 		if err != nil {
@@ -255,6 +271,27 @@ func (l *localChanges) apply(next map[string]proto.Message) error {
 		l.advanced = make(chan struct{})
 	}
 	return nil
+}
+
+func entryUnchanged(entry *localEntry, value proto.Message) bool {
+	if entry == nil || entry.removed {
+		return false
+	}
+	switch v := value.(type) {
+	case *dieterv1.Card:
+		return entry.card == v
+	case *dieterv1.Checkout:
+		return entry.checkout == v
+	case *dieterv1.Conversation:
+		return entry.activity == v
+	case *dieterv1.PeerSyncStatus:
+		return entry.peerSync == v
+	case *dieterv1.MachinePrivacy:
+		return entry.privacy == v
+	case *dieterv1.MailHeader:
+		return entry.mail == v
+	}
+	return false
 }
 
 // since returns the entries changed after a cursor, oldest first: at most
