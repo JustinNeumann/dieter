@@ -27,7 +27,17 @@ type Store struct {
 	checkpoints   conversationCheckpoints
 
 	usageMu    sync.Mutex
+	usageClock uint64
 	usageCache map[string]cardUsageCacheEntry
+
+	mergeMu      sync.Mutex
+	mergeChecked bool
+	mergeRev     mergeCheckRevision
+	mergeTargets []string
+
+	orphanMu    sync.Mutex
+	orphanClean bool
+	orphanRev   orphanCheckRevision
 }
 
 // New returns the conversations of dir; cards resolve through board.

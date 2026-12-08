@@ -13,6 +13,7 @@ import (
 // newer terminal event when an older checkpoint finishes publishing afterwards.
 type conversationStatusEntry struct {
 	status           string
+	hasQueue         bool
 	snapshot, events os.FileInfo
 	used             uint64
 }
@@ -37,10 +38,10 @@ func conversationStatusFiles(dir string) (os.FileInfo, os.FileInfo, error) {
 	return snapshot, events, nil
 }
 
-func (s *Store) Status(cardID string) (string, error) {
+func (s *Store) summary(cardID string) (string, bool, error) {
 	snapshot, events, err := conversationStatusFiles(s.Path(cardID))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	cache := &s.statuses
 	cache.mu.Lock()
@@ -49,24 +50,42 @@ func (s *Store) Status(cardID string) (string, error) {
 		entry.used = cache.clock
 		cache.entries[cardID] = entry
 		cache.mu.Unlock()
-		return entry.status, nil
+		return entry.status, entry.hasQueue, nil
 	}
 	cache.mu.Unlock()
 	conversation, err := s.loadConversation(cardID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	hasQueue := len(conversation.Queue) > 0
 	// loadConversation also seeds this cache when it publishes a stable replay.
 	// Cover its existing-projection and missing-journal paths without pairing an
 	// older result with revisions from a concurrent writer.
 	afterSnapshot, afterEvents, statErr := conversationStatusFiles(s.Path(cardID))
 	if statErr == nil && sameFileRevision(snapshot, afterSnapshot) && sameFileRevision(events, afterEvents) {
-		s.rememberConversationStatus(cardID, conversation.Status, snapshot, events)
+		s.rememberConversationSummary(cardID, conversation.Status, hasQueue, snapshot, events)
 	}
-	return conversation.Status, nil
+	return conversation.Status, hasQueue, nil
+}
+
+func (s *Store) Status(cardID string) (string, error) {
+	status, _, err := s.summary(cardID)
+	return status, err
+}
+
+// HasQueuedMessages reports whether cardID's durable conversation queue is
+// non-empty using the bounded summary cache, avoiding full transcript loads on
+// idle maintenance passes.
+func (s *Store) HasQueuedMessages(cardID string) (bool, error) {
+	_, hasQueue, err := s.summary(cardID)
+	return hasQueue, err
 }
 
 func (s *Store) rememberConversationStatus(id, status string, snapshot, events os.FileInfo) {
+	s.rememberConversationSummary(id, status, false, snapshot, events)
+}
+
+func (s *Store) rememberConversationSummary(id, status string, hasQueue bool, snapshot, events os.FileInfo) {
 	if len(status) > 128 {
 		return
 	}
@@ -87,5 +106,5 @@ func (s *Store) rememberConversationStatus(id, status string, snapshot, events o
 		delete(cache.entries, oldest)
 	}
 	cache.clock++
-	cache.entries[id] = conversationStatusEntry{status, snapshot, events, cache.clock}
+	cache.entries[id] = conversationStatusEntry{status: status, hasQueue: hasQueue, snapshot: snapshot, events: events, used: cache.clock}
 }

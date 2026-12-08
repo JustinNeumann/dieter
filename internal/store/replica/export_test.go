@@ -39,3 +39,10 @@ func (d PeerData) ClearViewCache() { clear(d.view.cache) }
 
 // ViewQueries counts reads made through this view, excluding snapshot admission.
 func (d PeerData) ViewQueries() int { return d.view.queries }
+
+// ListCacheStats reports cache hit, incremental delta, and cold load counts for ListSnapshot.
+func (s *Store) ListCacheStats() (hits, deltas, loads uint64) {
+	s.listCache.mu.Lock()
+	defer s.listCache.mu.Unlock()
+	return s.listCache.hits, s.listCache.deltas, s.listCache.loads
+}

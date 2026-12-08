@@ -78,6 +78,11 @@ func (s *Store) LookupReceipt(account, id string) (fingerprint string, value []b
 
 // Close releases the replica's database handles.
 func (s *Store) Close() error {
+	s.listCache.clear()
+	s.identityMu.Lock()
+	s.identityInfo = nil
+	s.identityVal = PeerIdentity{}
+	s.identityMu.Unlock()
 	s.peerDBMu.Lock()
 	peerDBs := s.peerDBs
 	s.peerDBs = nil

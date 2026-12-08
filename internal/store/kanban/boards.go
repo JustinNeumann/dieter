@@ -1,6 +1,7 @@
 package kanban
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -198,49 +199,34 @@ func (s *Store) UpdateBoardPromptTemplate(ref, template string) (model.Board, er
 }
 
 func (s *Store) listBoards() ([]model.Board, error) {
-	boards, err := s.sharedBoards()
-	active := boards[:0]
-	for _, board := range boards {
-		if !board.Retired {
-			active = append(active, board)
-		}
-	}
-	return active, err
-}
-
-func (s *Store) ListBoards(projectRef string) ([]model.Board, error) {
-	projectID := ""
-	activeProjects := map[string]bool{}
-	if projectRef != "" {
-		project, err := s.ResolveProject(projectRef)
-		if err != nil {
-			return nil, err
-		}
-		projectID = project.ID
-	} else {
-		projects, err := s.listProjects()
-		if err != nil {
-			return nil, err
-		}
-		for _, project := range projects {
-			if !project.Archived {
-				activeProjects[project.ID] = true
-			}
-		}
-	}
-	items, err := s.listBoards()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	result := make([]model.Board, 0, len(items))
-	for _, item := range items {
-		if projectID != "" && item.ProjectID != projectID {
-			continue
+	return cloneBoards(snap.activeBoards), nil
+}
+
+func (s *Store) ListBoards(projectRef string) ([]model.Board, error) {
+	snap, err := s.loadDirectory(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if projectRef != "" {
+		project, err := resolveProject(snap.activeProjects, snap.canonicalProjectRef(projectRef))
+		if err != nil {
+			return nil, err
 		}
-		if projectID == "" && !activeProjects[item.ProjectID] {
-			continue
+		boards := snap.boardsByProject[project.ID]
+		if boards == nil {
+			return []model.Board{}, nil
 		}
-		result = append(result, item)
+		return cloneBoards(boards), nil
+	}
+	result := make([]model.Board, 0, len(snap.activeBoards))
+	for _, item := range snap.activeBoards {
+		if snap.activeProjectSet[item.ProjectID] {
+			result = append(result, cloneBoard(item))
+		}
 	}
 	return result, nil
 }

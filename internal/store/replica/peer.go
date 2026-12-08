@@ -1,6 +1,7 @@
 package replica
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -31,11 +32,14 @@ type peerProgress struct {
 }
 
 type PeerData struct {
-	view       *peerView
-	Epoch      string              `json:"-"`
-	Sequence   uint64              `json:"-"`
-	EntityIDs  map[string][]string `json:"-"`
-	Membership map[string][]string `json:"-"`
+	view           *peerView
+	sharedReadOnly bool
+	Epoch          string              `json:"-"`
+	Sequence       uint64              `json:"-"`
+	EntityIDs      map[string][]string `json:"-"`
+	KeysByPrefix   map[string][]string `json:"-"`
+	ActiveItems    []string            `json:"-"`
+	Membership     map[string][]string `json:"-"`
 	crdt.State
 	LastSyncAt string `json:"lastSyncAt,omitempty"`
 	LastPeerID string `json:"lastPeerId,omitempty"`
@@ -45,10 +49,43 @@ type PeerData struct {
 func (s *Store) peerPath(account string) string {
 	return filepath.Join(s.home.Root, "peers", crdt.Revision(account)+".sqlite")
 }
+
+func sameFileInfo(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 func (s *Store) PeerIdentity() (PeerIdentity, error) {
+	path := filepath.Join(s.home.Root, "peers", "identity.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		s.identityMu.Lock()
+		s.identityInfo = nil
+		s.identityVal = PeerIdentity{}
+		s.identityMu.Unlock()
+		return PeerIdentity{}, err
+	}
+	s.identityMu.Lock()
+	if sameFileInfo(s.identityInfo, info) {
+		v := s.identityVal
+		s.identityMu.Unlock()
+		return v, nil
+	}
+	s.identityMu.Unlock()
+
 	var v PeerIdentity
-	err := readPeerJSON(filepath.Join(s.home.Root, "peers", "identity.json"), &v)
-	return v, err
+	if err := readPeerJSON(path, &v); err != nil {
+		return PeerIdentity{}, err
+	}
+	if after, statErr := os.Stat(path); statErr == nil && sameFileInfo(info, after) {
+		s.identityMu.Lock()
+		s.identityInfo = info
+		s.identityVal = v
+		s.identityMu.Unlock()
+	}
+	return v, nil
 }
 
 // BindPeerAccount is called only after GetAccount succeeds through authenticated
@@ -263,16 +300,28 @@ func ClonePeerState(source crdt.State) crdt.State {
 	return crdt.State{Records: records, Dirty: map[string]bool{}}
 }
 
+func recordArchived(r crdt.Record) bool {
+	for _, v := range r.Versions {
+		if bytes.Equal(v.Value, []byte("true")) {
+			return true
+		}
+	}
+	return false
+}
+
 func indexPeerData(data *PeerData) {
 	data.EntityIDs = map[string][]string{}
+	data.KeysByPrefix = map[string][]string{}
 	data.Membership = map[string][]string{}
-	for _, record := range data.Records {
+	data.ActiveItems = nil
+	for key, record := range data.Records {
 		entity, field := crdt.SplitField(record.ID)
+		kf := record.Kind + "/" + field
+		data.KeysByPrefix[kf] = append(data.KeysByPrefix[kf], key)
 		if _, ok := crdt.Selected(record); !ok {
 			continue
 		}
-		key := record.Kind + "/" + field
-		data.EntityIDs[key] = append(data.EntityIDs[key], entity)
+		data.EntityIDs[kf] = append(data.EntityIDs[kf], entity)
 		if record.Kind == "assignment" {
 			card, _, _ := strings.Cut(entity, ".")
 			data.Membership[card] = append(data.Membership[card], entity)
@@ -280,6 +329,21 @@ func indexPeerData(data *PeerData) {
 	}
 	for _, ids := range data.EntityIDs {
 		sort.Strings(ids)
+	}
+	for _, keys := range data.KeysByPrefix {
+		sort.Strings(keys)
+	}
+	for _, members := range data.Membership {
+		sort.Strings(members)
+	}
+	if itemIDs := data.EntityIDs["item/identity"]; len(itemIDs) > 0 {
+		active := make([]string, 0, len(itemIDs))
+		for _, id := range itemIDs {
+			if !recordArchived(data.Records[crdt.Key("item", id+".archived")]) {
+				active = append(active, id)
+			}
+		}
+		data.ActiveItems = active
 	}
 }
 

@@ -1,6 +1,7 @@
 package kanban
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,6 +136,7 @@ func (s *Store) CreateProject(input CreateProjectInput) (model.Project, error) {
 	if err = s.replica.WritePeerState(identity.Account, data, effects...); err != nil {
 		return model.Project{}, err
 	}
+	s.noteLocalWrite()
 	return s.ResolveProject(project.ID)
 }
 
@@ -212,81 +214,56 @@ func (s *Store) restoreProjectForCreation(
 	if err = s.replica.WritePeerState(identity.Account, data, effects...); err != nil {
 		return model.Project{}, err
 	}
+	s.noteLocalWrite()
 	return s.ResolveProject(project.ID)
 }
 
-func (s *Store) listProjects() ([]model.Project, error) { return s.sharedProjects() }
-
-func (s *Store) ListProjects() ([]model.Project, error) {
-	projects, err := s.listProjects()
+func (s *Store) listProjects() ([]model.Project, error) {
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	projects = filterProjectsByArchived(projects, false)
-	return s.enrichProjects(projects)
+	return cloneProjects(snap.allProjects), nil
+}
+
+func (s *Store) ListProjects() ([]model.Project, error) {
+	snap, err := s.loadDirectory(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return cloneProjects(snap.activeProjects), nil
 }
 
 func (s *Store) ListArchivedProjects() ([]model.Project, error) {
-	projects, err := s.listProjects()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	projects = filterProjectsByArchived(projects, true)
-	return s.enrichProjects(projects)
-}
-
-func filterProjectsByArchived(projects []model.Project, archived bool) []model.Project {
-	result := make([]model.Project, 0, len(projects))
-	for _, project := range projects {
-		if project.Archived == archived {
-			result = append(result, project)
-		}
-	}
-	return result
-}
-
-func (s *Store) enrichProjects(projects []model.Project) ([]model.Project, error) {
-	boards, boardErr := s.listBoards()
-	if boardErr != nil {
-		return nil, boardErr
-	}
-	cards, cardErr := s.ListAllCards(false)
-	if cardErr != nil {
-		return nil, cardErr
-	}
-	for i := range projects {
-		for _, board := range boards {
-			if board.ProjectID == projects[i].ID {
-				projects[i].BoardCount++
-			}
-		}
-		for _, card := range cards {
-			if card.ProjectID == projects[i].ID && !card.Archived {
-				if card.Scope == model.ConversationScopeChat {
-					projects[i].ChatCount++
-				} else {
-					projects[i].CardCount++
-				}
-			}
-		}
-	}
-	return projects, nil
+	return cloneProjects(snap.archivedProjects), nil
 }
 
 func (s *Store) ResolveProject(ref string) (model.Project, error) {
-	projects, err := s.listProjects()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return model.Project{}, err
 	}
-	return resolveProject(filterProjectsByArchived(projects, false), s.CanonicalProjectRef(ref))
+	project, err := resolveProject(snap.activeProjects, snap.canonicalProjectRef(ref))
+	if err != nil {
+		return model.Project{}, err
+	}
+	return cloneProject(project), nil
 }
 
 func (s *Store) ResolveProjectIncludingArchived(ref string) (model.Project, error) {
-	projects, err := s.listProjects()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return model.Project{}, err
 	}
-	return resolveProject(projects, s.CanonicalProjectRef(ref))
+	project, err := resolveProject(snap.allProjects, snap.canonicalProjectRef(ref))
+	if err != nil {
+		return model.Project{}, err
+	}
+	return cloneProject(project), nil
 }
 
 func resolveProject(projects []model.Project, ref string) (model.Project, error) {
@@ -395,6 +372,7 @@ func (s *Store) UpdateProjectWithHostnames(ref string, name, summary, prompt, pa
 		if err = home.WriteJSON(filepath.Join(s.home.Root, "checkouts", checkout.ID+".json"), checkout); err != nil {
 			return model.Project{}, err
 		}
+		s.noteLocalWrite()
 		project.Path = path
 	}
 	if hostnames != nil {

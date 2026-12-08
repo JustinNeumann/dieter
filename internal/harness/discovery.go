@@ -20,7 +20,19 @@ import (
 	"github.com/dbpprt/dieter/internal/platform/fault"
 )
 
-const discoveryTTL = 5 * time.Minute
+const (
+	// discoveryTTL bounds how long full-catalog discovery results (e.g.
+	// `dieter harness list`, GetHarnesses, GetSettingsOptions) are reused
+	// without re-spawning provider CLIs (agy, claude, omp/bun, pi, dsh).
+	discoveryTTL = 15 * time.Minute
+	// discoveryFailureTTL bounds failure backoff for a provider whose discovery
+	// failed, preventing retry storms from spawning subprocesses repeatedly.
+	discoveryFailureTTL = 2 * time.Minute
+	// targetedRefreshCooldown prevents ResolveSelectionWithRefresh from
+	// re-spawning a provider CLI on repeated misses right after a successful
+	// discovery of that provider.
+	targetedRefreshCooldown = 1 * time.Minute
+)
 
 var ErrCatalogUnavailable = fault.New(fault.Unavailable, "harness model catalog is temporarily unavailable")
 
@@ -30,27 +42,84 @@ type discoveryResult struct {
 	err    error
 }
 
+type catalogRefreshCall struct {
+	done chan struct{}
+}
+
+type providerDiscoveryState struct {
+	updatedAt   time.Time
+	succeededAt time.Time
+	failedAt    time.Time
+	lastErr     error
+	generation  uint64
+}
+
 type targetedDiscoveryCall struct {
 	done chan struct{}
 	err  error
 }
 
-// RefreshCatalog asks each installed harness for its current model and
-// reasoning capabilities. The YAML registry remains the compatibility and
-// provider-options layer; successfully discovered models are what clients see.
+func (c *Catalog) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Catalog) discoveryFresh(now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.discovered) > 0 && !c.discoveryUpdated.IsZero() && now.Sub(c.discoveryUpdated) < discoveryTTL
+}
+
+// Refresh asks each installed harness for its current model and reasoning
+// capabilities, caching results for discoveryTTL and coalescing concurrent
+// callers into a single in-flight refresh. The YAML registry remains the
+// compatibility and provider-options layer; successfully discovered models are
+// what clients see.
 func (c *Catalog) Refresh(ctx context.Context) []Adapter {
 	if c.static {
 		return c.Adapters()
 	}
-	c.discoveryMu.Lock()
-	defer c.discoveryMu.Unlock()
-	c.mu.RLock()
-	fresh := time.Since(c.discoveryUpdated) < discoveryTTL && len(c.discovered) > 0
-	c.mu.RUnlock()
-	if fresh {
+	if c.discoveryFresh(c.currentTime()) {
 		return c.Adapters()
 	}
-	c.refreshLocked(ctx)
+	c.refreshMu.Lock()
+	if c.discoveryFresh(c.currentTime()) {
+		c.refreshMu.Unlock()
+		return c.Adapters()
+	}
+	call := c.refreshInFlight
+	if call == nil {
+		if ctx.Err() != nil {
+			c.refreshMu.Unlock()
+			return c.Adapters()
+		}
+		call = &catalogRefreshCall{done: make(chan struct{})}
+		c.refreshInFlight = call
+		// Detach the shared refresh from a single caller's RPC timeout so slow
+		// providers (such as OMP) finish and populate the cache instead of
+		// being killed mid-flight and re-spawned by the next caller. Each
+		// provider remains bounded by discoverAdapter's own timeout.
+		refreshCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer func() {
+				c.refreshMu.Lock()
+				if c.refreshInFlight == call {
+					c.refreshInFlight = nil
+				}
+				close(call.done)
+				c.refreshMu.Unlock()
+			}()
+			c.refreshAll(refreshCtx)
+		}()
+	}
+	c.refreshMu.Unlock()
+
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+	}
 	return c.Adapters()
 }
 
@@ -64,69 +133,161 @@ func (c *Catalog) ResolveSelectionWithRefresh(ctx context.Context, providerID, m
 	if err == nil || strings.TrimSpace(modelID) == "" || c.static {
 		return adapter, model, err
 	}
-	if _, ok := c.ResolveAdapter(strings.TrimSpace(providerID)); !ok {
+	providerID = strings.TrimSpace(providerID)
+	if _, ok := c.ResolveAdapter(providerID); !ok {
 		return adapter, model, err
 	}
 
-	refreshErr := c.refreshAdapterOnce(ctx, strings.TrimSpace(providerID))
+	refreshErr := c.refreshAdapterOnce(ctx, providerID)
 	if refreshErr != nil {
 		if ctx.Err() != nil {
 			return adapter, model, ctx.Err()
 		}
 		return adapter, model, fmt.Errorf(
 			"%w: could not refresh %q before validating model %q: %w",
-			ErrCatalogUnavailable, strings.TrimSpace(providerID), strings.TrimSpace(modelID), refreshErr,
+			ErrCatalogUnavailable, providerID, strings.TrimSpace(modelID), refreshErr,
 		)
 	}
 	return c.ResolveSelection(providerID, modelID)
 }
 
-func (c *Catalog) refreshLocked(ctx context.Context) {
-	base := c.configuredSnapshot()
+func (c *Catalog) providerFreshForFullRefresh(providerID string, now time.Time) (skip bool, generation uint64) {
+	c.providerMu.Lock()
+	defer c.providerMu.Unlock()
+	state := c.providerState[providerID]
+	if state == nil {
+		return false, 0
+	}
+	if !state.succeededAt.IsZero() && now.Sub(state.succeededAt) < discoveryTTL {
+		return true, state.generation
+	}
+	if !state.failedAt.IsZero() && now.Sub(state.failedAt) < discoveryFailureTTL {
+		return true, state.generation
+	}
+	return false, state.generation
+}
 
-	results := make(chan discoveryResult, len(base))
+func (c *Catalog) recordProviderOutcome(providerID string, startGen *uint64, err error) (superseded bool) {
+	now := c.currentTime()
+	c.providerMu.Lock()
+	defer c.providerMu.Unlock()
+	if c.providerState == nil {
+		c.providerState = map[string]*providerDiscoveryState{}
+	}
+	state := c.providerState[providerID]
+	if state == nil {
+		state = &providerDiscoveryState{}
+		c.providerState[providerID] = state
+	}
+	if startGen != nil && state.generation != *startGen {
+		return true
+	}
+	state.updatedAt = now
+	state.generation++
+	if err == nil {
+		state.succeededAt = now
+		state.failedAt = time.Time{}
+		state.lastErr = nil
+	} else {
+		state.failedAt = now
+		state.lastErr = err
+	}
+	return false
+}
+
+func (c *Catalog) refreshAll(ctx context.Context) {
+	base := c.configuredSnapshot()
+	now := c.currentTime()
+
+	type fullDiscoveryItem struct {
+		result   discoveryResult
+		startGen uint64
+	}
+	results := make(chan fullDiscoveryItem, len(base))
+	skipped := make(map[string]bool, len(base))
 	var wait sync.WaitGroup
 	for _, adapter := range base {
 		adapter := adapter
 		if adapter.ID == "mock" {
 			continue
 		}
+		skip, startGen := c.providerFreshForFullRefresh(adapter.ID, now)
+		if skip {
+			skipped[adapter.ID] = true
+			continue
+		}
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			results <- c.discoverAdapter(ctx, adapter.ID)
+			results <- fullDiscoveryItem{
+				result:   c.discoverAdapter(ctx, adapter.ID),
+				startGen: startGen,
+			}
 		}()
 	}
 	wait.Wait()
 	close(results)
-	byID := map[string]discoveryResult{}
+	byID := make(map[string]fullDiscoveryItem, len(base))
+	superseded := make(map[string]bool, len(base))
 	for item := range results {
-		byID[item.id] = item
+		byID[item.result.id] = item
+		gen := item.startGen
+		var outcomeErr error
+		if item.result.err != nil {
+			outcomeErr = item.result.err
+		} else if len(item.result.models) == 0 {
+			outcomeErr = errors.New("discovery returned no models")
+		}
+		if c.recordProviderOutcome(item.result.id, &gen, outcomeErr) {
+			superseded[item.result.id] = true
+		}
 	}
-	// Snapshot at publication time so a successful provider-only recovery that
-	// completed while this full refresh was running cannot be overwritten by a
-	// slower failure from the full refresh.
-	previous := catalogByID(c.discoveredSnapshot())
+	// Snapshot previous state under c.mu.Lock() so a successful provider-only
+	// recovery that completed while this full refresh was running cannot be
+	// overwritten by a slower result from the full refresh.
+	c.mu.Lock()
+	previous := catalogByID(c.discovered)
 	for index := range base {
-		result := byID[base[index].ID]
+		id := base[index].ID
+		if skipped[id] || superseded[id] {
+			if retained, ok := previous[id]; ok {
+				base[index] = cloneAdapter(retained)
+			}
+			continue
+		}
+		result := byID[id].result
 		if result.err == nil && len(result.models) > 0 {
 			base[index] = mergeDiscoveredAdapter(base[index], result.models)
 			continue
 		}
-		if retained, ok := previous[base[index].ID]; ok {
-			base[index] = retained
-			slog.Warn("harness model discovery failed; retaining last-known-good catalog", "harness", base[index].ID, "error", result.err)
+		if retained, ok := previous[id]; ok {
+			base[index] = cloneAdapter(retained)
+			slog.Warn("harness model discovery failed; retaining last-known-good catalog", "harness", id, "error", result.err)
 		} else if result.err != nil {
-			slog.Debug("harness model discovery failed; using configured catalog", "harness", base[index].ID, "error", result.err)
+			slog.Debug("harness model discovery failed; using configured catalog", "harness", id, "error", result.err)
 		}
 	}
-	c.mu.Lock()
 	c.discovered = base
-	c.discoveryUpdated = time.Now()
+	c.discoveryUpdated = c.currentTime()
 	c.mu.Unlock()
 }
 
 func (c *Catalog) refreshAdapterOnce(ctx context.Context, providerID string) error {
+	c.providerMu.Lock()
+	if state := c.providerState[providerID]; state != nil {
+		now := c.currentTime()
+		if !state.succeededAt.IsZero() && now.Sub(state.succeededAt) < targetedRefreshCooldown {
+			c.providerMu.Unlock()
+			return nil
+		}
+		if !state.failedAt.IsZero() && now.Sub(state.failedAt) < discoveryFailureTTL {
+			err := state.lastErr
+			c.providerMu.Unlock()
+			return err
+		}
+	}
+	c.providerMu.Unlock()
+
 	c.targetedMu.Lock()
 	if call := c.targetedCalls[providerID]; call != nil {
 		c.targetedMu.Unlock()
@@ -137,16 +298,29 @@ func (c *Catalog) refreshAdapterOnce(ctx context.Context, providerID string) err
 			return ctx.Err()
 		}
 	}
+	if ctx.Err() != nil {
+		c.targetedMu.Unlock()
+		return ctx.Err()
+	}
 	call := &targetedDiscoveryCall{done: make(chan struct{})}
 	c.targetedCalls[providerID] = call
 	c.targetedMu.Unlock()
 
-	call.err = c.refreshAdapter(ctx, providerID)
-	c.targetedMu.Lock()
-	delete(c.targetedCalls, providerID)
-	close(call.done)
-	c.targetedMu.Unlock()
-	return call.err
+	refreshCtx := context.WithoutCancel(ctx)
+	go func() {
+		call.err = c.refreshAdapter(refreshCtx, providerID)
+		c.targetedMu.Lock()
+		delete(c.targetedCalls, providerID)
+		close(call.done)
+		c.targetedMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *Catalog) refreshAdapter(ctx context.Context, providerID string) error {
@@ -163,6 +337,7 @@ func (c *Catalog) refreshAdapter(ctx context.Context, providerID string) error {
 		return fmt.Errorf("unsupported harness %q", providerID)
 	}
 	result := c.discoverAdapter(ctx, providerID)
+	c.recordProviderOutcome(providerID, nil, result.err)
 	if result.err != nil {
 		slog.Warn("targeted harness model discovery failed", "harness", providerID, "error", result.err)
 		return result.err
@@ -208,16 +383,6 @@ func (c *Catalog) configuredSnapshot() []Adapter {
 	defer c.mu.RUnlock()
 	result := make([]Adapter, len(c.configured))
 	for index, adapter := range c.configured {
-		result[index] = cloneAdapter(adapter)
-	}
-	return result
-}
-
-func (c *Catalog) discoveredSnapshot() []Adapter {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	result := make([]Adapter, len(c.discovered))
-	for index, adapter := range c.discovered {
 		result[index] = cloneAdapter(adapter)
 	}
 	return result
@@ -394,7 +559,14 @@ func supportsEffort(model Model, effort string) bool {
 func (c *Catalog) runDiscoveryCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, discoveryExecutable(name), args...)
 	command.Env = c.env.discoveryEnvironment()
-	return command.Output()
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if stdout.Len() > 0 {
+		return stdout.Bytes(), err
+	}
+	return stderr.Bytes(), err
 }
 
 // discoveryHome is the DIETER_HOME whose pinned runtimes discovery reuses.
@@ -495,7 +667,7 @@ var (
 	claudeAliasPattern  = regexp.MustCompile(`(?s)--model <model>.*?\(e\.g\.\s*(.*?)\)\s*or a`)
 	quotedValuePattern  = regexp.MustCompile(`'([^']+)'`)
 	agyEffortPattern    = regexp.MustCompile(`--effort\s+.*?\(([a-z|]+)\)`)
-	agyModelLinePattern = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]*)\s{2,}(.+)$`)
+	agyModelLinePattern = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]*)(?:\t+|\s{2,})(.+)$`)
 )
 
 func (c *Catalog) discoverAntigravityModels(ctx context.Context) ([]Model, error) {
@@ -503,8 +675,33 @@ func (c *Catalog) discoverAntigravityModels(ctx context.Context) ([]Model, error
 	if err != nil {
 		return nil, err
 	}
+	models, err := parseAntigravityModels(modelsOut, nil)
+	if err != nil {
+		return nil, err
+	}
+	needsHelp := false
+	for _, m := range models {
+		if !hasFixedAntigravityEffortSuffix(m.ID) {
+			needsHelp = true
+			break
+		}
+	}
+	if !needsHelp {
+		return models, nil
+	}
 	helpOut, _ := c.runDiscovery(ctx, "agy", "--help")
+	if len(helpOut) == 0 {
+		return models, nil
+	}
 	return parseAntigravityModels(modelsOut, helpOut)
+}
+
+func hasFixedAntigravityEffortSuffix(id string) bool {
+	return strings.HasSuffix(id, "-low") ||
+		strings.HasSuffix(id, "-medium") ||
+		strings.HasSuffix(id, "-high") ||
+		strings.HasSuffix(id, "-xhigh") ||
+		strings.HasSuffix(id, "-max")
 }
 
 func parseAntigravityModels(modelsData, helpData []byte) ([]Model, error) {
@@ -550,9 +747,15 @@ func parseAntigravityModels(modelsData, helpData []byte) ([]Model, error) {
 		case strings.HasSuffix(id, "-medium"):
 			model.DefaultEffort = "medium"
 			model.Efforts = []string{"medium"}
+		case strings.HasSuffix(id, "-xhigh"):
+			model.DefaultEffort = "xhigh"
+			model.Efforts = []string{"xhigh"}
 		case strings.HasSuffix(id, "-high"):
 			model.DefaultEffort = "high"
 			model.Efforts = []string{"high"}
+		case strings.HasSuffix(id, "-max"):
+			model.DefaultEffort = "max"
+			model.Efforts = []string{"max"}
 		default:
 			model.Efforts = append([]string(nil), efforts...)
 		}

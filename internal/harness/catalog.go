@@ -65,10 +65,14 @@ type Catalog struct {
 	root       string
 	env        Environment
 
-	discoveryMu      sync.Mutex
 	discoveryUpdated time.Time
+	refreshMu        sync.Mutex
+	refreshInFlight  *catalogRefreshCall
+	providerMu       sync.Mutex
+	providerState    map[string]*providerDiscoveryState
 	targetedMu       sync.Mutex
 	targetedCalls    map[string]*targetedDiscoveryCall
+	now              func() time.Time
 
 	// Discovery seams; tests replace them on their own catalog.
 	discoverProvider func(context.Context, string) ([]Model, error)
@@ -99,7 +103,10 @@ func NewCatalog(options CatalogOptions) (*Catalog, error) {
 	}
 	c := &Catalog{
 		configured: items, source: source, mock: options.Mock, static: options.Static,
-		root: options.Root, env: options.Environment, targetedCalls: map[string]*targetedDiscoveryCall{},
+		root: options.Root, env: options.Environment,
+		providerState: map[string]*providerDiscoveryState{},
+		targetedCalls: map[string]*targetedDiscoveryCall{},
+		now:           time.Now,
 	}
 	c.discoverProvider = c.discoverModels
 	c.runDiscovery = c.runDiscoveryCommand

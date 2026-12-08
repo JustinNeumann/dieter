@@ -66,23 +66,26 @@ func (s *Store) Snapshot() (PeerIdentity, PeerData, error) {
 
 // ListSnapshot is Snapshot for projections over every card. Up to the
 // replica's list snapshot bound it returns the pinned revision as an indexed
-// in-memory state that this caller owns; larger replicas get the paging
-// snapshot. Close the data.
+// in-memory state (reusing cached revisions and catching up incrementally on
+// small writes); larger replicas get the paging snapshot. Close the data.
 func (s *Store) ListSnapshot() (PeerIdentity, PeerData, error) {
-	identity, data, err := s.Snapshot()
-	if err != nil || data.view == nil {
-		return identity, data, err
+	if err := s.home.CheckStorageSchema(); err != nil {
+		return PeerIdentity{}, PeerData{}, err
 	}
-	state, ok, err := data.materialize(s.listSnapshotMaxBytes)
+	identity, err := s.PeerIdentity()
+	if errors.Is(err, os.ErrNotExist) {
+		return identity, PeerData{State: crdt.State{Records: map[string]crdt.Record{}}}, nil
+	}
 	if err != nil {
-		data.Close()
 		return identity, PeerData{}, err
 	}
-	if !ok {
-		return identity, data, nil
+	if state, ok, err := s.cachedListSnapshot(identity.Account, s.listSnapshotMaxBytes); err != nil {
+		return identity, PeerData{}, err
+	} else if ok {
+		return identity, state, nil
 	}
-	data.Close()
-	return identity, state, nil
+	data, err := s.OpenPeerSnapshot(identity.Account)
+	return identity, data, err
 }
 
 // checkEnrollmentBinding refuses to publish as a peer identity that this

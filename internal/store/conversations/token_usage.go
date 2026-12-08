@@ -10,9 +10,12 @@ import (
 	"github.com/dbpprt/dieter/internal/model"
 )
 
+const maxTokenUsageEntries = 4096
+
 type cardUsageCacheEntry struct {
 	revision string
 	usage    model.TokenUsage
+	used     uint64
 }
 
 // Cache only small summaries, not transcripts. Including both file revisions
@@ -32,21 +35,43 @@ func (s *Store) TokenUsage(cardID string) *model.TokenUsage {
 		return nil
 	}
 	s.usageMu.Lock()
-	defer s.usageMu.Unlock()
 	if entry, ok := s.usageCache[cardID]; ok && entry.revision == revision {
+		s.usageClock++
+		entry.used = s.usageClock
+		s.usageCache[cardID] = entry
 		usage := entry.usage
+		s.usageMu.Unlock()
 		return &usage
 	}
+	s.usageMu.Unlock()
+
 	conversation, err := s.loadConversation(cardID)
 	if err != nil {
 		return &model.TokenUsage{Partial: true}
 	}
 	usage := conversationTokenUsage(conversation)
-	if s.usageCache == nil || len(s.usageCache) >= 512 {
+	s.putTokenUsageCache(cardID, revision, usage)
+	return &usage
+}
+
+func (s *Store) putTokenUsageCache(cardID, revision string, usage model.TokenUsage) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if s.usageCache == nil {
 		s.usageCache = make(map[string]cardUsageCacheEntry)
 	}
-	s.usageCache[cardID] = cardUsageCacheEntry{revision, usage}
-	return &usage
+	if _, exists := s.usageCache[cardID]; !exists && len(s.usageCache) >= maxTokenUsageEntries {
+		oldest := ""
+		age := ^uint64(0)
+		for key, entry := range s.usageCache {
+			if entry.used < age {
+				oldest, age = key, entry.used
+			}
+		}
+		delete(s.usageCache, oldest)
+	}
+	s.usageClock++
+	s.usageCache[cardID] = cardUsageCacheEntry{revision: revision, usage: usage, used: s.usageClock}
 }
 
 func conversationTokenUsage(conversation model.Conversation) model.TokenUsage {
@@ -126,10 +151,5 @@ func (s *Store) rememberTokenUsage(id string, conversation model.Conversation) {
 		}
 	}
 	usage := conversationTokenUsage(conversation)
-	s.usageMu.Lock()
-	defer s.usageMu.Unlock()
-	if s.usageCache == nil {
-		s.usageCache = make(map[string]cardUsageCacheEntry)
-	}
-	s.usageCache[id] = cardUsageCacheEntry{revision, usage}
+	s.putTokenUsageCache(id, revision, usage)
 }

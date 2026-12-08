@@ -1,6 +1,7 @@
 package kanban
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,31 +23,9 @@ const absentBoardRetirement = "absent"
 // keep a board forever). The index is built once, without projecting cards.
 func boardReferenceIndex(data replica.PeerData) map[string][]string {
 	refs := map[string][]string{}
-	archived := map[string]bool{}
-	data.Fail(data.EachMatching("item/", ".archived", func(record crdt.Record) error {
-		id, field := crdt.SplitField(record.ID)
-		if field != "archived" {
-			return nil
-		}
-		// An unarchive on any peer, or an unreadable value, keeps the item live.
-		live, seen := false, false
-		for _, version := range record.Versions {
-			if version.Deleted {
-				continue
-			}
-			var value bool
-			seen = true
-			live = live || json.Unmarshal(version.Value, &value) != nil || !value
-		}
-		archived[id] = seen && !live
-		return nil
-	}))
 	visit := func(record crdt.Record) error {
 		id, field := crdt.SplitField(record.ID)
 		if !(record.Kind == "item" && field == "placement" || record.Kind == "schedule" && field == "summary") {
-			return nil
-		}
-		if record.Kind == "item" && archived[id] {
 			return nil
 		}
 		for _, version := range record.Versions {
@@ -66,7 +45,7 @@ func boardReferenceIndex(data replica.PeerData) map[string][]string {
 		}
 		return nil
 	}
-	data.Fail(data.EachMatching("item/", ".placement", visit))
+	data.Fail(replica.EachUnarchivedItemPlacement(data, visit))
 	data.Fail(data.EachMatching("schedule/", ".summary", visit))
 	for board, values := range refs {
 		sort.Strings(values)
@@ -82,6 +61,19 @@ func boardReferenceIndex(data replica.PeerData) map[string][]string {
 		refs[board] = unique
 	}
 	return refs
+}
+
+func boardRetirementRequested(record crdt.Record) bool {
+	for _, v := range record.Versions {
+		if v.Deleted {
+			continue
+		}
+		var retired bool
+		if json.Unmarshal(v.Value, &retired) == nil && retired {
+			return true
+		}
+	}
+	return false
 }
 
 func projectBoardRetirement(board *model.Board, record crdt.Record, references []string) {
@@ -109,13 +101,13 @@ func projectBoardRetirement(board *model.Board, record crdt.Record, references [
 // GetBoard uses an exact identity and includes retired boards and archived
 // projects. Mutations requiring an active board must still use ResolveBoard.
 func (s *Store) GetBoard(id string) (model.Board, error) {
-	boards, err := s.sharedBoards()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return model.Board{}, err
 	}
-	for _, board := range boards {
+	for _, board := range snap.allBoards {
 		if board.ID == id {
-			return board, nil
+			return cloneBoard(board), nil
 		}
 	}
 	return model.Board{}, fmt.Errorf("board %q: %w", id, home.ErrNotFound)
@@ -147,14 +139,14 @@ func (s *Store) ListRetiredBoards(projectID, after, revision string, limit int) 
 	if limit > 100 {
 		return RetiredBoardPage{}, fault.New(fault.Invalid, "page size must not exceed 100")
 	}
-	boards, err := s.sharedBoards()
+	snap, err := s.loadDirectory(context.Background())
 	if err != nil {
 		return RetiredBoardPage{}, err
 	}
 	values := []model.Board{}
-	for _, board := range boards {
+	for _, board := range snap.allBoards {
 		if board.Retired && (projectID == "" || projectID == board.ProjectID) {
-			values = append(values, board)
+			values = append(values, cloneBoard(board))
 		}
 	}
 	sort.Slice(values, func(i, j int) bool { return values[i].ID < values[j].ID })
@@ -278,5 +270,6 @@ func (s *Store) SetBoardRetired(input BoardRetirementInput) (model.Board, error)
 		return zero, err
 	}
 	err = s.replica.WritePeerStateReceipt(identity.Account, data, &replica.Receipt{ID: receiptID, Fingerprint: fingerprint, Value: raw})
+	s.noteLocalWrite()
 	return board, err
 }

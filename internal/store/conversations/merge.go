@@ -2,6 +2,7 @@ package conversations
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -9,7 +10,46 @@ import (
 	"github.com/dbpprt/dieter/internal/platform/fault"
 	"github.com/dbpprt/dieter/internal/store/home"
 	"github.com/dbpprt/dieter/internal/store/kanban"
+	"github.com/dbpprt/dieter/internal/store/replica"
 )
+
+type mergeDirStamp struct {
+	exists  bool
+	modNano int64
+	size    int64
+}
+
+func statMergeDir(path string) mergeDirStamp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return mergeDirStamp{}
+	}
+	return mergeDirStamp{exists: true, modNano: info.ModTime().UnixNano(), size: info.Size()}
+}
+
+type mergeCheckRevision struct {
+	metadata        home.Revision
+	replica         replica.Revision
+	cardDir         mergeDirStamp
+	archivedCardDir mergeDirStamp
+}
+
+func (s *Store) currentMergeCheckRevision() (mergeCheckRevision, error) {
+	metadata, err := s.home.MetadataRevision()
+	if err != nil {
+		return mergeCheckRevision{}, err
+	}
+	repRev, err := s.replica.CurrentRevision()
+	if err != nil {
+		return mergeCheckRevision{}, err
+	}
+	return mergeCheckRevision{
+		metadata:        metadata,
+		replica:         repRev,
+		cardDir:         statMergeDir(s.home.CardDir()),
+		archivedCardDir: statMergeDir(s.home.ArchivedCardDir()),
+	}, nil
+}
 
 // MergeCard transfers only the initial request, preserving both conversations.
 // A durable intent precedes delivery; the target's event records a receipt so
@@ -126,15 +166,28 @@ func (s *Store) MergeCard(sourceRef, targetRef string) (model.Card, error) {
 
 // RecoverCardMerges finishes only accepted intents, never resubmitting a receipt.
 func (s *Store) RecoverCardMerges() ([]string, error) {
-	cards, err := s.kanban.ListCards(kanban.CardFilter{IncludeArchived: true})
+	pending := s.home.SyncMutationPending()
+	var rev mergeCheckRevision
+	var haveRev bool
+	if !pending {
+		if r, err := s.currentMergeCheckRevision(); err == nil {
+			rev, haveRev = r, true
+			s.mergeMu.Lock()
+			if s.mergeChecked && s.mergeRev == rev {
+				targets := slices.Clone(s.mergeTargets)
+				s.mergeMu.Unlock()
+				return targets, nil
+			}
+			s.mergeMu.Unlock()
+		}
+	}
+	cards, err := s.kanban.LocalMergedCards()
 	if err != nil {
 		return nil, err
 	}
 	var targets []string
+	mergedAny := false
 	for _, card := range cards {
-		if s.kanban.RequireLocalCard(card) != nil {
-			continue
-		}
 		if card.MergedIntoCardID == "" {
 			continue
 		}
@@ -144,11 +197,21 @@ func (s *Store) RecoverCardMerges() ([]string, error) {
 			}
 			continue
 		}
+		mergedAny = true
 		merged, err := s.MergeCard(card.ID, card.MergedIntoCardID)
 		if err != nil {
 			return targets, err
 		}
 		targets = append(targets, merged.MergedIntoCardID)
+	}
+	if haveRev && !mergedAny && !s.home.SyncMutationPending() {
+		if after, err := s.currentMergeCheckRevision(); err == nil && after == rev {
+			s.mergeMu.Lock()
+			s.mergeChecked = true
+			s.mergeRev = rev
+			s.mergeTargets = slices.Clone(targets)
+			s.mergeMu.Unlock()
+		}
 	}
 	return targets, nil
 }
